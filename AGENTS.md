@@ -25,8 +25,10 @@ model, evaluates realized outcomes, and paper-trades the results.
 - **No numpy, no pandas.** Math (Ridge regression, indicators, returns) is pure
   Python + `decimal`/`statistics`. Do not add a numeric dependency without
   asking.
-- **Not a git repository.** Do not run `git` (there is no repo). Do not assume
-  version-control safety nets.
+- **Git repository on branch `main`** with no remote configured. Commit freely on
+  `main`; **do not `git push`** (there is no remote) and do not add one without
+  asking. `.gitignore` excludes `.venv/`, `var/` (runtime DBs/logs), and caches —
+  keep it that way.
 - **`ruff` is configured in `pyproject.toml` (line-length 110) but NOT installed
   in `.venv`.** Lint is not runnable here; rely on `python -m py_compile` and
   the test suite instead.
