@@ -1,0 +1,126 @@
+# Live-capable experiment template.
+#
+# The chat/aggregator endpoint and the System One endpoint are intentionally
+# independent. Replace the URLs/models below with your local LM Studio or
+# llama.cpp servers, then set LLM_API_KEY / SYSTEMONE_API_KEY if your servers
+# require bearer authentication.
+#
+# This template targets:
+#   - GMO Coin crypto Public REST + WebSocket for BTCUSD (GMO API symbol BTC)
+#   - an OpenAI-compatible chat endpoint for agents and aggregation
+#   - a TypeSafe-compatible POST /v1/systemone endpoint for Strategy C
+run:
+  name: fx-llm-live
+  variant: 4-agents
+  replicate: 1
+  seed: 42
+  notes: "Live-capable template; verify endpoints before use."
+
+time:
+  prediction_interval_s: 60
+  prediction_horizon_s: 60
+  decision_interval_ms: 500
+  warmup_bars: 60
+  candle_interval_s: 60
+  lookback_candles: 60
+  scheduler_grace_ms: 500
+
+market:
+  provider: gmo_crypto
+  # BTCUSD is this experiment's internal name. GMO's public API lists the
+  # BTC/JPY market as "BTC", so api_symbol performs that explicit mapping.
+  symbol: XRP
+  api_symbol: XRP
+  rest_url: https://api.coin.z.com/public
+  ws_url: wss://api.coin.z.com/ws/public/v1
+  ws_control_min_interval_s: 1.0
+  bootstrap_days: 2
+  stale_quote_ms: 5000
+  max_spread_pips: 1000.0
+  pip_size: 1.0
+  tick_size: 1.0
+  max_jump_pips: 100000.0
+  reconnect_min_s: 1.0
+  reconnect_max_s: 30.0
+  status_poll_s: 30.0
+
+llm:
+  provider: openai_compat
+  base_url: http://REMOVED:1234/v1
+  model: locals/lfm3-1.7b
+  api_key_env: LLM_API_KEY
+  temperature: 0.7
+  top_p: 0.95
+  max_tokens: 4096
+  timeout_s: 60
+  max_retries: 2
+  structured_output: json_schema
+  concurrency: 5
+
+prompts:
+  common: agents/_common.md
+
+aggregator:
+  prompt: agents/aggregator.md
+  temperature: 0.2
+  max_tokens: 4096
+
+decision:
+  provider: systemone
+  # Set this to a different host/port to run System One separately.
+  base_url: http://172.0.0.1:1234/v1
+  model: d1-2b
+  api_key_env: SYSTEMONE_API_KEY
+  timeout_ms: 500
+  max_answer_age_ms: 1500
+  min_interval_ms: 500
+  questions_file: decisions/adaptive_systemone.yaml
+  fallback: flat
+  min_remaining_s: 1.0
+  neutral_hold: true
+
+trading:
+  initial_capital_jpy: 1000000
+  units_per_signal: 100
+  contract_size: 0.0001
+  max_positions: 1
+  max_leverage: 10.0
+  commission_bps: 0.0
+  slippage_pips: 0.1
+  max_spread_pips: 1000.0
+  daily_loss_limit_pct: 2.0
+  close_at_target: true
+  close_positions_on_stop: true
+  performance_snapshot_interval_s: 5.0
+
+prediction:
+  min_successful_agents: 2
+  max_backlog_warn: 10
+  store_rendered_prompts: true
+
+storage:
+  path: var/fx_experiment_live.sqlite3
+  retention_days: 90
+
+logging:
+  level: INFO
+  dir: var/log
+  json: true
+
+agents:
+  - id: momentum
+    prompt: agents/momentum.md
+  - id: trend
+    prompt: agents/trend.md
+  - id: mean_reversion
+    prompt: agents/mean_reversion.md
+  #- id: volatility
+  #  prompt: agents/volatility.md
+  #- id: risk
+  #  prompt: agents/risk.md
+  #- id: price_action
+  #  prompt: agents/price_action.md
+  - id: technical
+    prompt: agents/technical.md
+  #- id: contrarian
+  #  prompt: agents/contrarian.md

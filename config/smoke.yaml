@@ -1,0 +1,117 @@
+# Fast offline smoke configuration. Short horizons are for verification only.
+run:
+  name: fx-llm-smoke
+  variant: smoke-8-agents
+  replicate: 1
+  seed: 7
+  notes: "Fast synthetic/fake verification; not a realistic experiment."
+
+time:
+  prediction_interval_s: 5
+  prediction_horizon_s: 5
+  decision_interval_ms: 100
+  warmup_bars: 5
+  candle_interval_s: 60
+  lookback_candles: 30
+  scheduler_grace_ms: 100
+
+market:
+  provider: synthetic
+  symbol: BTCUSD
+  stale_quote_ms: 3000
+  max_spread_pips: 10.0
+  pip_size: 1.0
+  tick_size: 1.0
+  max_jump_pips: 100000.0
+  synthetic_tick_ms: 50
+  synthetic_seed: 7
+  synthetic_start_price: 12000000.0
+  synthetic_volatility_pips: 4.0
+  synthetic_spread_pips: 2.0
+  synthetic_history_bars: 60
+
+llm:
+  provider: fake
+  base_url: http://REMOVED:1234/v1
+  model: fake-chat
+  api_key_env: LLM_API_KEY
+  temperature: 0.7
+  max_tokens: 700
+  timeout_s: 5
+  max_retries: 1
+  structured_output: json_schema
+  concurrency: 8
+  fake_latency_ms: 2
+  fake_failure_rate: 0.0
+  seed: 7
+
+prompts:
+  common: agents/_common.md
+
+aggregator:
+  prompt: agents/aggregator.md
+  temperature: 0.2
+  max_tokens: 900
+
+decision:
+  provider: fake_systemone
+  base_url: http://REMOVED:1234/v1
+  model: fake-systemone
+  api_key_env: SYSTEMONE_API_KEY
+  timeout_ms: 500
+  max_answer_age_ms: 1500
+  min_interval_ms: 100
+  questions_file: decisions/adaptive_systemone.yaml
+  fallback: flat
+  fake_latency_ms: 1
+  fake_failure_rate: 0.0
+  min_remaining_s: 0.1
+  neutral_hold: true
+  min_execution_confidence: 0.5
+
+trading:
+  initial_capital_jpy: 1000000
+  # 100 units x 0.0001 BTC = 0.01 BTC per signal.
+  units_per_signal: 100
+  contract_size: 0.0001
+  max_positions: 1
+  max_leverage: 10.0
+  commission_bps: 0.0
+  slippage_pips: 0.1
+  max_spread_pips: 10.0
+  daily_loss_limit_pct: 2.0
+  close_at_target: true
+  close_positions_on_stop: true
+  performance_snapshot_interval_s: 1.0
+
+prediction:
+  min_successful_agents: 2
+  max_backlog_warn: 10
+  store_rendered_prompts: true
+
+storage:
+  path: var/fx_experiment_smoke.sqlite3
+  retention_days: 7
+
+logging:
+  level: INFO
+  dir: var/log
+  json: true
+
+agents:
+  - id: momentum
+    prompt: agents/momentum.md
+  - id: trend
+    prompt: agents/trend.md
+  - id: mean_reversion
+    prompt: agents/mean_reversion.md
+  - id: volatility
+    prompt: agents/volatility.md
+  - id: risk
+    prompt: agents/risk.md
+  - id: price_action
+    prompt: agents/price_action.md
+  - id: technical
+    prompt: agents/technical.md
+  - id: contrarian
+    prompt: agents/contrarian.md
