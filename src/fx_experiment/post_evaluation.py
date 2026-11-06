@@ -33,7 +33,18 @@ class PostEvaluationService:
                 continue
             origin_ns = int(row["origin_ns"])
             target_ns = int(row["target_ns"])
-            ticks = self.db.get_ticks_between(run_id, origin_ns, target_ns, limit=5000)
+            ticks = self.db.get_ticks_between(run_id, origin_ns, target_ns, limit=200)
+            mids = [float(t.get("mid") or 0) for t in ticks]
+            digest = json.dumps(
+                {
+                    "n": len(mids),
+                    "first": mids[0] if mids else None,
+                    "last": mids[-1] if mids else None,
+                    "high": max(mids) if mids else None,
+                    "low": min(mids) if mids else None,
+                },
+                separators=(",", ":"),
+            )
             prompt = (
                 "You are a post-evaluation judge. For each role signal below, determine whether the "
                 "predicted market phenomenon actually occurred between origin and expiry. "
@@ -41,10 +52,13 @@ class PostEvaluationService:
                 "Return JSON with verdicts: YES/NO/UNVERIFIABLE.\n\n"
                 f"Origin_ns={origin_ns} Target_ns={target_ns}\n"
                 f"Role outputs: {json.dumps(role_outputs, sort_keys=True, default=str)}\n"
-                f"Ticks: {json.dumps(ticks[:200], sort_keys=True, default=str)}\n"
+                f"Ticks digest: {digest}\n"
             )
             request = ChatRequest(
-                messages=[{"role": "system", "content": prompt}],
+                messages=[
+                    {"role": "system", "content": "You are the post-evaluation stage of a short-horizon directional prediction experiment."},
+                    {"role": "user", "content": prompt},
+                ],
                 schema=POST_EVALUATION_OUTPUT_SCHEMA,
                 schema_name="post_evaluation",
                 temperature=0.2,
@@ -93,6 +107,8 @@ class PostEvaluationService:
                 raw_response=response.raw_text,
                 parsed=response.parsed,
                 usage=response.usage,
+                request_id=response.request_id,
+                prompt_bytes=len(prompt.encode("utf-8")),
             )
         return written
 

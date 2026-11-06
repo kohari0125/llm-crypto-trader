@@ -139,11 +139,12 @@ def test_role_fields_parsed_from_default_roles():
 
     r1 = next((r for r in ec.roles if r.id == "R1_momentum"), None)
     assert r1 is not None
-    assert len(r1.fields) == 6
-    assert r1.fields[0].name == "0.5s return"
-    assert r1.fields[0].path == "returns.0.5s"
-    assert r1.fields[1].path == "returns.1s"
-    assert r1.fields[2].path == "returns.5s"
+    assert len(r1.fields) == 9  # includes the shared horizon_volatility field
+    r1_paths = [f.path for f in r1.fields]
+    assert "indicators.horizon_volatility" in r1_paths
+    assert "returns.0.5s" in r1_paths
+    assert "returns.1s" in r1_paths
+    assert "returns.5s" in r1_paths
 
     r3 = next((r for r in ec.roles if r.id == "R3_trend"), None)
     assert r3 is not None
@@ -155,18 +156,20 @@ def test_role_fields_parsed_from_default_roles():
 
     r6 = next((r for r in ec.roles if r.id == "R6_volume_liquidity"), None)
     assert r6 is not None
-    assert len(r6.fields) == 6
-    assert r6.fields[0].path == "quote.mid"
+    assert len(r6.fields) == 8  # includes the shared horizon_volatility field
+    assert "quote.mid" in [f.path for f in r6.fields]
     assert "quote.volume" in [f.path for f in r6.fields]
     assert "indicators.volume_ratio_5" in [f.path for f in r6.fields]
 
     # Check R8 (risk) has the risk-relevant fields
     r8 = next((r for r in ec.roles if r.id == "R8_risk"), None)
     assert r8 is not None
-    assert len(r8.fields) == 5
-    assert r8.fields[0].path == "quote.spread_pips"
-    assert r8.fields[1].path == "quote.age_ms"
-    assert r8.fields[2].path == "indicators.realized_volatility.5"
+    assert len(r8.fields) == 7  # includes the shared horizon_volatility field
+    r8_paths = [f.path for f in r8.fields]
+    assert "indicators.horizon_volatility" in r8_paths
+    assert "quote.spread_pips" in r8_paths
+    assert "quote.age_ms" in r8_paths
+    assert "indicators.realized_volatility.5" in r8_paths
 
 
 def test_render_role_with_field_specs(config: ExperimentConfig):

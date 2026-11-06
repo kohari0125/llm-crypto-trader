@@ -200,6 +200,8 @@ class Database:
             raw_response TEXT,
             parsed_json TEXT,
             usage_json TEXT,
+            request_id TEXT,
+            prompt_bytes INTEGER,
             parse_status TEXT NOT NULL DEFAULT 'ok'
         );
         CREATE INDEX IF NOT EXISTS idx_llm_run_purpose ON llm_calls(run_id, purpose, started_at_ns);
@@ -580,6 +582,18 @@ class Database:
         );
         CREATE INDEX IF NOT EXISTS idx_quality_run_time ON data_quality_events(run_id, ts_ns);
 
+        CREATE TABLE IF NOT EXISTS snapshot_replay_points (
+            replay_run_id TEXT NOT NULL,
+            source_run_id TEXT NOT NULL,
+            source_session_id TEXT NOT NULL,
+            replay_session_id TEXT NOT NULL,
+            origin_ns INTEGER NOT NULL,
+            target_ns INTEGER NOT NULL,
+            PRIMARY KEY (replay_run_id, source_session_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_replay_points_replay ON snapshot_replay_points(replay_run_id);
+        CREATE INDEX IF NOT EXISTS idx_replay_points_source ON snapshot_replay_points(source_run_id);
+
         CREATE TABLE IF NOT EXISTS replay_runs (
             id TEXT PRIMARY KEY,
             source_run_id TEXT NOT NULL,
@@ -600,6 +614,8 @@ class Database:
         additions = (
             ("agent_sessions", "role_weight_version", "TEXT"),
             ("llm_calls", "parse_status", "TEXT NOT NULL DEFAULT 'ok'"),
+            ("llm_calls", "request_id", "TEXT"),
+            ("llm_calls", "prompt_bytes", "INTEGER"),
             ("role_outputs", "probabilities_json", "TEXT"),
             ("role_outputs", "parse_status", "TEXT NOT NULL DEFAULT 'ok'"),
             ("market_ticks", "volume", "REAL"),
@@ -627,6 +643,55 @@ class Database:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
         except sqlite3.OperationalError:
             pass
+
+    def get_prediction_inputs(self, run_id: str, limit: int | None = None) -> list[dict[str, Any]]:
+        sql = """SELECT id, run_id, origin_ns, target_ns, captured_at_ns, snapshot_json, snapshot_sha256
+                   FROM prediction_inputs WHERE run_id=? ORDER BY origin_ns ASC"""
+        params: list[Any] = [run_id]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [dict(r) for r in self._rows(sql, params)]
+
+    def get_prediction_input_by_origin(self, run_id: str, origin_ns: int) -> dict[str, Any] | None:
+        return self._row(
+            """SELECT id, run_id, origin_ns, target_ns, captured_at_ns, snapshot_json, snapshot_sha256
+               FROM prediction_inputs WHERE run_id=? AND origin_ns=?""",
+            (run_id, int(origin_ns)),
+        )
+
+    def insert_snapshot_replay_points(self, rows: Sequence[tuple[str, str, str, str, int, int]]) -> int:
+        with self._lock, self.conn:
+            cur = self.conn.executemany(
+                """INSERT OR IGNORE INTO snapshot_replay_points
+                   (replay_run_id, source_run_id, source_session_id, replay_session_id, origin_ns, target_ns)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                rows,
+            )
+            return cur.rowcount
+
+    def get_snapshot_replay_points(self, replay_run_id: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._rows(
+            """SELECT replay_run_id, source_run_id, source_session_id, replay_session_id, origin_ns, target_ns
+               FROM snapshot_replay_points WHERE replay_run_id=? ORDER BY origin_ns""",
+            (replay_run_id,),
+        )]
+
+    def create_replay(self, replay_id: str, source_run_id: str, mode: str, latency_mode: str, started_at_ns: int) -> None:
+        self._write(
+            "INSERT INTO replay_runs (id, source_run_id, mode, latency_mode, started_at_ns, status) VALUES (?, ?, ?, ?, ?, 'RUNNING')",
+            (replay_id, source_run_id, mode, latency_mode, int(started_at_ns)),
+        )
+
+    def complete_replay(self, replay_id: str, *, result_json: str | None = None, error: str | None = None) -> None:
+        from .models import now_ns
+
+        self._write(
+            """UPDATE replay_runs SET completed_at_ns=?, status=CASE WHEN ? IS NULL THEN 'COMPLETED' ELSE 'FAILED' END,
+               result_json=?, error=? WHERE id=?""",
+            (now_ns(), error, result_json, error, replay_id),
+        )
+
     # ------------------------------------------------------------------ #
     # Generic helpers
     # ------------------------------------------------------------------ #
@@ -1182,13 +1247,15 @@ class Database:
         parsed: dict[str, Any] | None,
         usage: dict[str, Any] | None,
         parse_status: str = "ok",
+        request_id: str | None = None,
+        prompt_bytes: int | None = None,
     ) -> int:
         return self._write(
             """INSERT INTO llm_calls
                (run_id,session_id,purpose,agent_id,provider,model,endpoint,request_json,prompt_sha256,
                 started_at_ns,finished_at_ns,latency_ms,attempt,http_status,success,error,raw_response,
-                parsed_json,usage_json,parse_status)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                parsed_json,usage_json,parse_status,request_id,prompt_bytes)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 run_id,
                 session_id,
@@ -1210,6 +1277,8 @@ class Database:
                 _json(parsed) if parsed is not None else None,
                 _json(usage or {}),
                 parse_status,
+                request_id,
+                prompt_bytes,
             ),
         )
 
@@ -2072,6 +2141,23 @@ class Database:
                 "SELECT * FROM system_snapshots WHERE run_id=? ORDER BY ts_ns ASC LIMIT ?", (run_id, limit)
             )
         ]
+
+    def get_llm_calls(self, run_id: str, purpose: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM llm_calls WHERE run_id=?"
+        params: list[Any] = [run_id]
+        if purpose:
+            sql += " AND purpose=?"
+            params.append(purpose)
+        sql += " ORDER BY started_at_ns ASC"
+        rows = []
+        for r in self._rows(sql, params):
+            row = dict(r)
+            try:
+                row["usage"] = json.loads(row.pop("usage_json") or "{}")
+            except json.JSONDecodeError:
+                row["usage"] = {}
+            rows.append(row)
+        return rows
 
     def get_llm_latencies(self, run_id: str, purpose: str | None = None) -> list[float]:
         sql = "SELECT latency_ms FROM llm_calls WHERE run_id=? AND success=1"

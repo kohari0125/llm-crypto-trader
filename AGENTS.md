@@ -32,6 +32,9 @@ model, evaluates realized outcomes, and paper-trades the results.
 - **`ruff` is configured in `pyproject.toml` (line-length 110) but NOT installed
   in `.venv`.** Lint is not runnable here; rely on `python -m py_compile` and
   the test suite instead.
+- **The `sqlite3` CLI is available** (`/usr/bin/sqlite3`, 3.45.1). Use it to
+  inspect runtime databases under `var/` directly; open read-only while a run
+  is live (e.g. `sqlite3 -readonly var/fx_experiment.sqlite3`).
 - LLM endpoints default to a local LM Studio server
   (`http://REMOVED:1234/v1`) and are **faked in tests**
   (`provider: fake` / `fake_systemone`), so tests never need a real model.
@@ -76,6 +79,15 @@ Consequences that are easy to get wrong:
   list** — even if the YAML also lists `agents`. (e.g.
   `config/live-doge-x8-One-d1.yaml` sets `pipeline_mode: refreshed`; its
   `agents:` block is not what the roles pipeline calls.)
+- In the refreshed pipeline the `R1`–`R8` roles are answered by the **System One
+  endpoint** (`decision.base_url` / `decision.model`, via
+  `SystemOneClient.ask_role`) from per-role minimal snapshots (`roles[].fields`);
+  the **chat model** (`llm.*`) is used for the integration call that returns the
+  final `BUY`/`SELL`/`HOLD` and for the LLM post-evaluation judge
+  (`post_evaluation.py`). `aggressiveness.level` only changes how readily roles
+  and the integration call `UP`/`DOWN` vs `NEUTRAL`/`HOLD`, never the trading
+  gates. The 6-hour ETH long run (`config/live-eth-x8-One-d1-trade.yaml`: 30 s
+  interval, 180 s horizon) used this pipeline.
 - Config validation (`config.py:_validate_agents`) only requires **at least
   one** of agents/roles enabled, and `enabled_roles` defaults to the 8 built-in
   roles. In tests, `conftest.py` force-enables all 8 roles regardless of the
@@ -89,8 +101,9 @@ wins): `TRADING_DISABLED` → `DATA_RELIABILITY_VETO` → `SPREAD_LIMIT` →
 ## Config schema (pydantic, `extra="forbid"`)
 
 `ExperimentConfig` sections (all in `config.py`, all reject unknown keys):
-`run`, `time`, `market`, `llm`, `prompts`, `aggregator`, `decision`,
-`role_weight`, `trading`, `prediction`, `storage`, `logging`, `agents`, `roles`.
+`run`, `time`, `market`, `llm`, `prompts`, `aggregator`, `aggressiveness`,
+`decision`, `role_weight`, `trading`, `prediction`, `storage`, `logging`,
+`agents`, `roles`.
 
 Because `extra="forbid"` is set, **a typo or stale key in a YAML raises
 `ConfigError`** at load — not a silent ignore. Key fields to remember:
@@ -103,21 +116,27 @@ Because `extra="forbid"` is set, **a typo or stale key in a YAML raises
 - `decision.trading_enabled`: **default `False`** → all decisions become
   `TRADING_DISABLED`/HOLD. This is the master paper-trading kill-switch.
 - `time.prediction_horizon_s` (default 60.0): the fixed forward horizon `H`
-  used for `target_ns = origin_ns + H`.
+  used for `target_ns = origin_ns + H`. The ETH long-run config pairs
+  `prediction_interval_s: 30` with `prediction_horizon_s: 180`.
 - `storage.path` / `logging.dir` are resolved relative to the project dir and
   land under `var/`.
 
 ## Safety invariants — do not break these
 
-1. **No live trading.** `decision.trading_enabled` defaults to `False`.
-   **Shipped configs keep it off** — no `config/*.yaml` currently sets it to
-   `True`. Never flip a shipped config to `True` "to make it work".
+1. **No live trading.** `decision.trading_enabled` defaults to `False` and the
+   broker is always simulated. Only the paper-trading trial configs
+   (`config/*-trade.yaml`, `config/replay-eth-*.yaml`) set it to `True`; every
+   other shipped config keeps it off. Never flip a config to `True` "to make it
+   work" and never add a real broker.
 2. **`DisabledEstimator` is the safe estimator default.** Enabling `ridge`
-   (or any learned estimator) is an evaluation choice, not a default.
+   (or any learned estimator) is an evaluation choice, not a default. Only the
+   paper-trading trial configs enable `ridge` (the 6-hour ETH long run is one);
+   do not carry that into other shipped configs.
 3. **Test-only overrides live in `tests/conftest.py`** and must NOT leak into
-   shipped configs: `decision.trading_enabled=True`,
-   `decision.min_real_fraction=0.0`, `USD_JPY@150`, tiny horizons. These
-   exist so tests exercise the trading/data-quality paths offline.
+   shipped configs: `decision.min_real_fraction=0.0`, `USD_JPY@150`, tiny
+   horizons (and `decision.trading_enabled=True` outside the deliberate
+   paper-trading trial configs). These exist so tests exercise the
+   trading/data-quality paths offline.
 4. Data-reliability gate: decisions require a minimum fraction of **real**
    (non-synthetic) recent samples (`min_real_fraction`, default 0.5) and veto
    on stale/spread. Keep synthetic data from silently passing as real.
@@ -135,7 +154,9 @@ Because `extra="forbid"` is set, **a typo or stale key in a YAML raises
 
 `smoke.yaml` (synthetic + fake LLM) is the safe offline config to exercise the
 full loop quickly. `offline.yaml` is the CLI default. `live-*.yaml` need the
-real GMO endpoints + a reachable LLM.
+real GMO endpoints + a reachable LLM; the `*-trade.yaml` variants are the
+paper-trading trials (e.g. `live-eth-x8-One-d1-trade.yaml`, used for the 6-hour
+ETH long run).
 
 ## Module map (`src/fx_experiment/`)
 
@@ -143,6 +164,8 @@ real GMO endpoints + a reachable LLM.
 - `service.py` — `ExperimentService` orchestrator; selects pipeline by `pipeline_mode`.
 - `prediction.py` — legacy `PredictionPipeline` (agents).
 - `role_pipeline.py` — refreshed `RolePipeline` (roles R1–R8) + estimator refit.
+- `aggressiveness.py` — vol/spread-normalized UP/DOWN vs NEUTRAL/HOLD policy;
+  `post_evaluation.py` — LLM judge of role signals (`role_signal_evaluations`).
 - `aggregation.py` — hybrid role/agent probability aggregation.
 - `decision.py` — `DecisionEngine` + gate cascade + `PredictionContext`.
 - `estimators.py` — expected-return estimators + `EstimationValidator`.
@@ -158,4 +181,5 @@ real GMO endpoints + a reachable LLM.
 - Run `.venv/bin/python -m pytest` (or the relevant subset) — it must be green
   (the 2 network-dependent skips are acceptable).
 - `python -m py_compile` the files you touched.
-- Confirm you did not enable trading or a learned estimator in a shipped config.
+- Confirm you did not enable trading or a learned estimator in a shipped config
+  outside the paper-trading trial configs.

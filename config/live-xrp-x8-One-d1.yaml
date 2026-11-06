@@ -18,7 +18,7 @@ run:
 
 time:
   prediction_interval_s: 30
-  prediction_horizon_s: 60
+  prediction_horizon_s: 120
   decision_interval_ms: 500
   warmup_bars: 60
   candle_interval_s: 60
@@ -37,7 +37,7 @@ market:
   bootstrap_days: 2
   stale_quote_ms: 5000
   max_spread_pips: 1000.0
-  pip_size: 1.0
+  pip_size: 0.001
   tick_size: 1.0
   max_jump_pips: 100000.0
   reconnect_min_s: 1.0
@@ -51,7 +51,7 @@ llm:
   api_key_env: LLM_API_KEY
   temperature: 0.7
   top_p: 0.95
-  max_tokens: 8192
+  max_tokens: 16384
   timeout_s: 60
   max_retries: 2
   structured_output: json_schema
@@ -64,7 +64,7 @@ prompts:
 aggregator:
   prompt: agents/aggregator.md
   temperature: 0.2
-  max_tokens: 4096
+  max_tokens: 8192
 
 decision:
   provider: systemone
@@ -81,13 +81,13 @@ decision:
   neutral_hold: true
 
 trading:
-  initial_capital_jpy: 10000
+  initial_capital_jpy: 100000
   units_per_signal: 100
   contract_size: 0.0001
   max_positions: 1
   max_leverage: 10.0
   commission_bps: 0.0
-  slippage_pips: 0.1
+  slippage_pips: 1.0
   max_spread_pips: 1000.0
   daily_loss_limit_pct: 2.0
   close_at_target: true
@@ -99,6 +99,13 @@ prediction:
   max_backlog_warn: 10
   store_rendered_prompts: true
   pipeline_mode: refreshed
+
+# Prediction-sensitivity policy for the roles pipeline. "balanced" is the
+# default. This only changes how readily the roles / final-decision layer call
+# UP/DOWN vs NEUTRAL/HOLD; it never touches the trading gates (edge,
+# execution confidence, spread, reliability, trading_enabled).
+aggressiveness:
+  level: aggressive
 
 storage:
   path: var/fx_experiment_live.sqlite3

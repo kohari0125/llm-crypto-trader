@@ -6,18 +6,22 @@ from pathlib import Path
 from typing import Any
 
 from .config import ExperimentConfig, canonical_json, load_decision_questions, sha256_text
-from .models import AGENT_OUTPUT_SCHEMA, AGGREGATOR_OUTPUT_SCHEMA, ROLE_OUTPUT_SCHEMA
 from .storage import Database
 
 
 @dataclass(slots=True)
 class PromptRegistry:
     common_text: str
-    agent_texts: dict[str, str]
-    role_texts: dict[str, str]
-    aggregator_text: str
-    decision_questions_text: str
-    decision_questions: dict[str, Any]
+    # Asset-agnostic framing for the refreshed role pipeline. Kept separate from
+    # ``common_text`` (the legacy, asset-specific BTCUSD prompt) so its "neutral
+    # by default" bias is not injected into role prompts and cancelling the
+    # Aggressiveness thresholds.
+    role_common_text: str = ""
+    agent_texts: dict[str, str] = field(default_factory=dict)
+    role_texts: dict[str, str] = field(default_factory=dict)
+    aggregator_text: str = ""
+    decision_questions_text: str = ""
+    decision_questions: dict[str, Any] = field(default_factory=dict)
     paths: dict[str, str] = field(default_factory=dict)
     hashes: dict[str, str] = field(default_factory=dict)
 
@@ -28,6 +32,14 @@ class PromptRegistry:
         agent_texts: dict[str, str] = {}
         paths: dict[str, str] = {"_common": str(common_path)}
         hashes: dict[str, str] = {"_common": sha256_text(common_text)}
+        role_common_path = config.role_common_prompt_path()
+        role_common_text = (
+            role_common_path.read_text(encoding="utf-8").strip()
+            if role_common_path.is_file()
+            else ""
+        )
+        paths["_role_common"] = str(role_common_path)
+        hashes["_role_common"] = sha256_text(role_common_text)
         for agent in config.enabled_agents:
             path = config.agent_prompt_path(agent)
             text = path.read_text(encoding="utf-8").strip()
@@ -52,6 +64,7 @@ class PromptRegistry:
         hashes["decision_questions"] = sha256_text(questions_text)
         return cls(
             common_text=common_text,
+            role_common_text=role_common_text,
             agent_texts=agent_texts,
             role_texts=role_texts,
             aggregator_text=aggregator_text,
@@ -63,6 +76,10 @@ class PromptRegistry:
 
     def persist(self, db: Database, run_id: str) -> None:
         db.save_prompt(run_id, "_common", self.paths["_common"], self.hashes["_common"], self.common_text)
+        if self.role_common_text:
+            db.save_prompt(
+                run_id, "_role_common", self.paths["_role_common"], self.hashes["_role_common"], self.role_common_text
+            )
         for agent_id, text in self.agent_texts.items():
             db.save_prompt(run_id, agent_id, self.paths[agent_id], self.hashes[agent_id], text)
         for role_id, text in self.role_texts.items():
@@ -85,7 +102,6 @@ class PromptRegistry:
     def render_agent(self, agent_id: str, snapshot: dict[str, Any]) -> str:
         role = self.agent_texts[agent_id]
         snapshot_json = canonical_json(snapshot)
-        schema_json = canonical_json(AGENT_OUTPUT_SCHEMA)
         return f"""{self.common_text}
 
 ## Your assigned analysis lens: {agent_id}
@@ -98,13 +114,9 @@ class PromptRegistry:
 {snapshot_json}
 ```
 
-## Required output JSON Schema
-
-```json
-{schema_json}
-```
-
-Return exactly one JSON object. Do not wrap it in Markdown fences. Do not add commentary outside the JSON object."""
+Return exactly one JSON object conforming to the server-side schema. Do not wrap it
+in Markdown fences. Do not add commentary outside the JSON object. Do not put literal
+double quotation marks inside string values -- paraphrase or escape them."""
 
     def render_role(
         self,
@@ -121,7 +133,6 @@ Return exactly one JSON object. Do not wrap it in Markdown fences. Do not add co
         else:
             effective = snapshot
         snapshot_json = canonical_json(effective)
-        schema_json = canonical_json(ROLE_OUTPUT_SCHEMA)
         data_notes = snapshot.get("data_notes", {}) if isinstance(snapshot, dict) else {}
         quality = data_notes.get("data_quality", "unknown")
         real_frac = data_notes.get("real_frac")
@@ -141,7 +152,7 @@ Return exactly one JSON object. Do not wrap it in Markdown fences. Do not add co
                 "inferring real-market direction from fabricated data."
             )
         notes = "\n".join(notes_lines)
-        return f"""{self.common_text}
+        return f"""{self.role_common_text}
 
 ## Your assigned role: {role_id}
 
@@ -157,16 +168,11 @@ Return exactly one JSON object. Do not wrap it in Markdown fences. Do not add co
 {snapshot_json}
 ```
 
-## Required output JSON Schema
-
-```json
-{schema_json}
-```
-
-Return exactly one JSON object. Do not wrap it in Markdown fences. Do not add commentary outside the JSON object."""
+Return exactly one JSON object conforming to the server-side schema. Do not wrap it
+in Markdown fences. Do not add commentary outside the JSON object. Do not put literal
+double quotation marks inside string values -- paraphrase or escape them."""
 
     def render_aggregator(self, payload: dict[str, Any]) -> str:
-        schema_json = canonical_json(AGGREGATOR_OUTPUT_SCHEMA)
         payload_json = canonical_json(payload)
         return f"""{self.aggregator_text}
 
@@ -176,13 +182,9 @@ Return exactly one JSON object. Do not wrap it in Markdown fences. Do not add co
 {payload_json}
 ```
 
-## Required output JSON Schema
-
-```json
-{schema_json}
-```
-
-Return exactly one JSON object. Do not wrap it in Markdown fences. Do not add commentary outside the JSON object."""
+Return exactly one JSON object conforming to the server-side schema. Do not wrap it
+in Markdown fences. Do not add commentary outside the JSON object. Do not put literal
+double quotation marks inside string values -- paraphrase or escape them."""
 
     def agent_prompt_hash(self, agent_id: str, rendered: str) -> str:
         _ = agent_id

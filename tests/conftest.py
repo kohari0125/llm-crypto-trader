@@ -19,6 +19,7 @@ def _absolute_config_payload(tmp_path: Path) -> dict[str, Any]:
     """Load smoke.yaml and rewrite every path so it works from tmp_path."""
     payload = yaml.safe_load((CONFIG_DIR / "smoke.yaml").read_text(encoding="utf-8"))
     payload["prompts"]["common"] = str(CONFIG_DIR / "agents" / "_common.md")
+    payload["prompts"]["role_common"] = str(CONFIG_DIR / "roles" / "_role_common.md")
     payload["aggregator"]["prompt"] = str(CONFIG_DIR / "agents" / "aggregator.md")
     payload["decision"]["questions_file"] = str(
         CONFIG_DIR / "decisions" / "adaptive_systemone.yaml"

@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import os
 import random
 import re
 import time
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from typing import Any, Protocol
 
 import httpx
 
 from .config import LLMConfig
-from .models import AGENT_OUTPUT_SCHEMA, AGGREGATOR_OUTPUT_SCHEMA, Direction, LLMResponse
+from .models import AGENT_OUTPUT_SCHEMA, AGGREGATOR_OUTPUT_SCHEMA, Direction, LLMResponse, now_ns
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -65,11 +70,32 @@ def _balanced_json_object(text: str) -> str | None:
     return None
 
 
+def _strip_control_chars(text: str) -> str:
+    """Drop ASCII C0/C1 control characters (keeps \\n \\r \\t).
+
+    Chat servers occasionally leak raw control bytes into otherwise-valid JSON,
+    which no parser accepts even though the structure is recoverable.
+    """
+    return "".join(
+        ch for ch in text if ch in "\n\r\t" or (ord(ch) >= 32 and not 127 <= ord(ch) <= 159)
+    )
+
+
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def _repair_trailing_commas(text: str) -> str:
+    """Remove a comma immediately before a closing brace/bracket (JSON5-ism)."""
+    return _TRAILING_COMMA_RE.sub(r"\1", text)
+
+
 def _json_candidates(text: str) -> list[str]:
     """Yield plausible JSON substrings in preference order.
 
     Handles whole-text JSON, fenced JSON blocks, prose before/after a fence,
-    and multiple fences.
+    multiple fences, control-byte leakage, and trailing commas.  Every
+    candidate still goes through json.loads + the caller's schema validation,
+    so none of these widen what is accepted as valid output.
     """
     text = text.strip()
     if not text:
@@ -84,6 +110,19 @@ def _json_candidates(text: str) -> list[str]:
         obj = _balanced_json_object(source)
         if obj is not None:
             candidates.append(obj)
+    grown = list(candidates)
+    for candidate in candidates:
+        stripped = _strip_control_chars(candidate)
+        if stripped != candidate:
+            grown.append(stripped)
+        repaired = _repair_trailing_commas(candidate)
+        if repaired != candidate:
+            grown.append(repaired)
+        if stripped != candidate:
+            repaired_stripped = _repair_trailing_commas(stripped)
+            if repaired_stripped != stripped:
+                grown.append(repaired_stripped)
+    candidates = grown
     deduped: list[str] = []
     seen: set[str] = set()
     for candidate in candidates:
@@ -133,12 +172,17 @@ def _extract_content(payload: dict[str, Any]) -> str:
 class OpenAICompatChatClient:
     provider_name = "openai_compat"
 
-    def __init__(self, config: LLMConfig) -> None:
+    def __init__(
+        self,
+        config: LLMConfig,
+        recorder: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.config = config
         self.model = config.model
         self.base_url = config.base_url.rstrip("/")
         self.endpoint = f"{self.base_url}/chat/completions"
         self._client = httpx.AsyncClient(timeout=config.timeout_s)
+        self.recorder = recorder
 
     def _headers(self) -> dict[str, str]:
         key = os.environ.get(self.config.api_key_env, "")
@@ -194,6 +238,8 @@ class OpenAICompatChatClient:
         last_response_text = ""
         while attempts < budget:
             attempts += 1
+            attempt_started = time.monotonic()
+            attempt_started_ns = now_ns()
             payload = self._payload(request, mode)
             last_request_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
             try:
@@ -206,6 +252,39 @@ class OpenAICompatChatClient:
                     # schema is too large for its decoder). Fall back to 'text';
                     # the prompt enforces JSON output, which is then parsed here.
                     # The shape correction does not consume the retry budget.
+                    body_snippet = response.text[:500]
+                    logger.warning(
+                        "LLM server rejected json_schema (HTTP %s); falling back to "
+                        "UNCONSTRAINED text mode for %s: %s",
+                        response.status_code,
+                        request.schema_name,
+                        body_snippet,
+                    )
+                    if self.recorder is not None:
+                        try:
+                            self.recorder(
+                                {
+                                    "purpose": request.purpose,
+                                    "model": self.model,
+                                    "provider": self.provider_name,
+                                    "endpoint": self.endpoint,
+                                    "request_json": last_request_json,
+                                    "http_status": response.status_code,
+                                    "response_text": response.text[:2000],
+                                    "error": (
+                                        f"json_schema rejected (HTTP {response.status_code}): {body_snippet}"
+                                    ),
+                                    "latency_ms": (time.monotonic() - attempt_started) * 1000,
+                                    "started_at_ns": attempt_started_ns,
+                                    "finished_at_ns": now_ns(),
+                                    "attempt": attempts,
+                                    "prompt_bytes": len(
+                                        json.dumps(request.messages, ensure_ascii=False).encode("utf-8")
+                                    ),
+                                }
+                            )
+                        except Exception:
+                            logger.exception("LLM attempt recorder failed")
                     mode = "text"
                     attempts -= 1
                     continue
@@ -222,6 +301,7 @@ class OpenAICompatChatClient:
                     error = None
                 return LLMResponse(
                     raw_text=content,
+                    request_id=body.get("id") if isinstance(body.get("id"), str) else None,
                     parsed=parsed,
                     usage=body.get("usage", {}) or {},
                     latency_ms=(time.monotonic() - started) * 1000,
@@ -285,6 +365,15 @@ class FakeChatClient:
             output = self._aggregate(request.metadata)
         elif request.purpose == "role":
             output = self._role(request.metadata)
+        elif request.purpose == "role_batch":
+            batch = request.metadata.get("batch", [])
+            snapshot = request.metadata.get("snapshot") or {}
+            output = {
+                "outputs": [
+                    self._role({"role_id": str(entry.get("role_id", "role")), "snapshot": snapshot})
+                    for entry in batch
+                ]
+            }
         elif request.purpose == "integration":
             output = self._integrate(request.metadata)
         elif request.purpose == "post_eval":
@@ -296,6 +385,7 @@ class FakeChatClient:
         raw = json.dumps(output, sort_keys=True)
         return LLMResponse(
             raw_text=raw,
+            request_id=f"fake-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]}",
             parsed=output,
             usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             latency_ms=(time.monotonic() - started) * 1000,
@@ -304,7 +394,7 @@ class FakeChatClient:
             error=None,
             attempts=1,
             request_json=json.dumps(
-                {"model": self.model, "messages": request.messages[:1], "purpose": request.purpose},
+                {"model": self.model, "messages": request.messages, "purpose": request.purpose},
                 ensure_ascii=False,
             ),
             response_json=raw,
@@ -460,10 +550,55 @@ def _as_float(value: Any) -> float | None:
         return None
 
 
-def make_chat_client(config: LLMConfig, seed: int | None = None) -> ChatClient:
+def make_llm_attempt_recorder(db: Any, run_id: str) -> Callable[[dict[str, Any]], None]:
+    """Persist one llm_calls row per server-rejected json_schema attempt.
+
+    The chat client does not hold a database handle; callers opt in by
+    building this recorder and handing it to ``make_chat_client``.  Every
+    recorder failure is swallowed (with a log) so a bookkeeping hiccup can
+    never break the prediction pipeline.
+    """
+
+    def _record(row: dict[str, Any]) -> None:
+        try:
+            db.save_llm_call(
+                run_id=run_id,
+                session_id=None,
+                purpose=str(row.get("purpose") or "unknown"),
+                agent_id=None,
+                provider=str(row.get("provider") or "openai_compat"),
+                model=str(row.get("model") or ""),
+                endpoint=row.get("endpoint"),
+                request_json=str(row.get("request_json") or ""),
+                prompt_sha256=None,
+                started_at_ns=int(row.get("started_at_ns") or 0),
+                finished_at_ns=int(row.get("finished_at_ns") or 0),
+                latency_ms=float(row.get("latency_ms") or 0.0),
+                attempt=int(row.get("attempt") or 1),
+                http_status=row.get("http_status"),
+                success=False,
+                error=row.get("error"),
+                raw_response=str(row.get("response_text") or ""),
+                parsed=None,
+                usage=None,
+                parse_status="failed",
+                request_id=None,
+                prompt_bytes=row.get("prompt_bytes"),
+            )
+        except Exception:
+            logger.exception("failed to record rejected json_schema attempt")
+
+    return _record
+
+
+def make_chat_client(
+    config: LLMConfig,
+    seed: int | None = None,
+    recorder: Callable[[dict[str, Any]], None] | None = None,
+) -> ChatClient:
     if config.provider == "fake":
         return FakeChatClient(config, seed=seed)
-    return OpenAICompatChatClient(config)
+    return OpenAICompatChatClient(config, recorder=recorder)
 
 
 __all__ = [
@@ -472,6 +607,7 @@ __all__ = [
     "FakeChatClient",
     "OpenAICompatChatClient",
     "make_chat_client",
+    "make_llm_attempt_recorder",
     "AGENT_OUTPUT_SCHEMA",
     "AGGREGATOR_OUTPUT_SCHEMA",
 ]

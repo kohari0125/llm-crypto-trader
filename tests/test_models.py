@@ -9,9 +9,11 @@ from pydantic import ValidationError
 from fx_experiment.models import (
     AGENT_OUTPUT_SCHEMA,
     AGGREGATOR_OUTPUT_SCHEMA,
+    INTEGRATION_OUTPUT_SCHEMA,
     AgentOutput,
     AggregatorOutput,
     Direction,
+    IntegrationOutput,
     Quote,
     TargetPosition,
     iso_to_ns,
@@ -113,6 +115,29 @@ def test_aggregator_output_validation():
             expected_volatility=0.0,
             agreement=1.2,
         )
+
+
+def test_integration_output_truncates_long_text_instead_of_rejecting():
+    long_summary = "x" * 5000
+    long_reason = "y" * 3000
+    output = IntegrationOutput(
+        decision="HOLD",
+        confidence=0.5,
+        reasoning_summary=long_summary,
+        candidate_accepted=False,
+        rejection_reason=long_reason,
+    )
+    assert output.reasoning_summary == "x" * 4000
+    assert output.rejection_reason == "y" * 2000
+
+
+def test_integration_schema_requires_candidate_accepted():
+    assert set(INTEGRATION_OUTPUT_SCHEMA["required"]) == {
+        "decision",
+        "confidence",
+        "reasoning_summary",
+        "candidate_accepted",
+    }
 
 
 def test_output_schemas_match_models():

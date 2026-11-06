@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -23,6 +25,58 @@ from .models import (
 )
 from .prompts import PromptRegistry
 from .storage import Database, new_id
+
+
+_DECISION_ALIASES: dict[str, str] = {
+    "BUY": "BUY", "LONG": "BUY", "UP": "BUY", "CALL": "BUY", "BULLISH": "BUY",
+    "SELL": "SELL", "SHORT": "SELL", "DOWN": "SELL", "PUT": "SELL", "BEARISH": "SELL",
+    "HOLD": "HOLD", "NEUTRAL": "HOLD", "FLAT": "HOLD", "WAIT": "HOLD", "NO_TRADE": "HOLD",
+}
+
+
+def _normalize_integration_decision(value: Any) -> str | None:
+    """Map a model-emitted decision token onto the BUY/SELL/HOLD vocabulary.
+
+    Handles case variants and common synonyms (LONG/UP -> BUY, SHORT/DOWN -> SELL,
+    NEUTRAL/FLAT -> HOLD) so a near-miss token does not fail schema validation.
+    Returns ``None`` when the token is not a recognizable direction.
+    """
+    if not isinstance(value, str):
+        return None
+    return _DECISION_ALIASES.get(value.strip().upper())
+
+
+def _coerce_integration_dict(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Best-effort normalization of a model-emitted integration object.
+
+    Tolerates a lowercase/synonymous decision and a confidence given as a number,
+    a numeric string, or a 0-100 percentage, so minor formatting drift does not
+    turn a valid answer into a parse failure.
+    """
+    out = dict(parsed)
+    if "decision" in out:
+        normalized = _normalize_integration_decision(out.get("decision"))
+        if normalized is not None:
+            out["decision"] = normalized
+    if "confidence" in out:
+        try:
+            value = float(out["confidence"])
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and math.isfinite(value):
+            if value > 1.0:
+                # The prompt asks for [0, 1]. Values in (1, 2] are almost always
+                # slight overshoots of that scale -> clamp to 1.0. Values in
+                # [2, 100] read as a 0-100 percentage -> scale down. Beyond 100
+                # is out of range -> clamp high.
+                if value <= 2.0:
+                    value = 1.0
+                elif value <= 100.0:
+                    value = value / 100.0
+                else:
+                    value = 1.0
+            out["confidence"] = min(1.0, max(0.0, value))
+    return out
 
 
 @dataclass(slots=True)
@@ -95,6 +149,15 @@ class RolePipeline:
         self.estimator = estimator
         self.systemone_client = systemone_client
         self.clock = clock
+        from .aggressiveness import resolve as _resolve_aggressiveness
+
+        # Prediction-sensitivity policy (WS2/WS3). Affects how readily the role
+        # layer and the final-decision layer classify UP/DOWN vs NEUTRAL/HOLD; it
+        # never touches the trading gates.
+        self.aggressiveness = _resolve_aggressiveness(
+            config.aggressiveness.level,
+            config.aggressiveness.profiles.get(config.aggressiveness.level),
+        )
         self.queue: asyncio.Queue[SessionJob | None] = asyncio.Queue()
         self._worker: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
@@ -244,31 +307,28 @@ class RolePipeline:
 
         roles = self.config.enabled_roles
         total = len(roles)
-        tasks = [self._run_role(job, role.id) for role in roles]
-        runs = await asyncio.gather(*tasks, return_exceptions=True)
-        successful = [r for r in runs if isinstance(r, RoleRun) and r.status == "OK" and r.output is not None]
-        failed = [r for r in runs if isinstance(r, RoleRun) and r.status != "OK"]
-        expired = self.clock.now_ns() >= job.target_ns or job.expired_at_enqueue
-
-        if len(successful) < 1:
-            failed_errors = "; ".join(f"{f.role_id}({f.status}): {f.error}" for f in failed if isinstance(f, RoleRun))
-            completed = self.clock.now_ns()
-            self.db.update_session(job.session_id, status=SessionStatus.FAILED.value, completed_at_ns=completed, inference_ms=(completed - started_ns) / 1_000_000, error=f"only {len(successful)} of {total} roles succeeded ({failed_errors})" if failed_errors else f"only {len(successful)} of {total} roles succeeded", partial=1)
-            self.stats.failed += 1
-            return
-
-        # Persist role outputs (including failed ones)
+        # WS6: the deterministic candidate is computed once per session so every
+        # role, the integration prompt, and the persisted audit all agree.
+        signal = self.aggressiveness.signal_report(job.snapshot)
+        if self.config.prediction.roles_batch == "single":
+            runs = await self._run_committee(job, signal)
+        else:
+            tasks = [self._run_role(job, role.id, signal) for role in roles]
+            runs = list(await asyncio.gather(*tasks, return_exceptions=True))
+        # Convert any raw exceptions into RoleRun entries so failures are
+        # counted and reported instead of silently disappearing.
         completed_ns = self.clock.now_ns()
-        for run in runs:
+        converted: list[RoleRun] = []
+        for i, run in enumerate(runs):
             if isinstance(run, Exception):
-                # Convert exception to a RoleRun with error info
-                error_run = RoleRun(
-                    role_id=f"unknown_{runs.index(run)}",
+                role_id = roles[i].id if i < len(roles) else f"unknown_{i}"
+                converted.append(RoleRun(
+                    role_id=role_id,
                     status="ERROR",
                     output=None,
                     raw_output="",
                     latency_ms=0,
-                    error=f"unexpected exception: {run}",
+                    error=f"unexpected exception: {run!r}",
                     llm_call_id=None,
                     prompt_sha256="",
                     rendered_prompt=None,
@@ -276,9 +336,17 @@ class RolePipeline:
                     completed_at_ns=completed_ns,
                     timed_out=False,
                     parse_status="failed",
-                )
-                runs[runs.index(run)] = error_run
-                continue
+                ))
+            else:
+                converted.append(run)
+        runs = converted
+        successful = [r for r in runs if isinstance(r, RoleRun) and r.status == "OK" and r.output is not None]
+        failed = [r for r in runs if isinstance(r, RoleRun) and r.status != "OK"]
+        expired = self.clock.now_ns() >= job.target_ns or job.expired_at_enqueue
+
+        # Persist role outputs (successful and failed) before any early return
+        # so partial failures are auditable.
+        for run in runs:
             self.db.save_role_output(
                 output_id=new_id("roleout"),
                 run_id=self.run_id,
@@ -298,6 +366,13 @@ class RolePipeline:
                 parse_status=run.parse_status,
             )
 
+        if len(successful) < 1:
+            failed_errors = "; ".join(f"{f.role_id}({f.status}): {f.error}" for f in failed)
+            completed = self.clock.now_ns()
+            self.db.update_session(job.session_id, status=SessionStatus.FAILED.value, completed_at_ns=completed, inference_ms=(completed - started_ns) / 1_000_000, error=f"only {len(successful)} of {total} roles succeeded ({failed_errors})" if failed_errors else f"only {len(successful)} of {total} roles succeeded", partial=1)
+            self.stats.failed += 1
+            return
+
         # Integration LLM
         role_outputs_payload = [
             {
@@ -309,6 +384,19 @@ class RolePipeline:
             }
             for r in successful
         ]
+        # The full payload is persisted with the prediction for audit; the
+        # integration prompt may send a slim variant instead.
+        integration_payload = role_outputs_payload
+        if self.config.prediction.integration_payload == "slim":
+            integration_payload = [
+                {
+                    "role_id": r.role_id,
+                    "choice": r.output.choice.value,
+                    "score": r.output.score,
+                    "weight": weight_map.get(r.role_id, 1.0),
+                }
+                for r in successful
+            ]
         aggregate = aggregate_role_probabilities(
             [
                 {
@@ -324,7 +412,7 @@ class RolePipeline:
             weight_map,
         )
         integration_text, integration_output, integration_call_id, integration_error, integration_latency, aggregator_parse_status = await self._run_integration(
-            job, role_outputs_payload, weight_map, aggregate
+            job, integration_payload, weight_map, aggregate, signal
         )
         completed = self.clock.now_ns()
 
@@ -344,9 +432,17 @@ class RolePipeline:
         base_bid = Decimal(str(quote.get("bid", base_mid)))
         base_ask = Decimal(str(quote.get("ask", base_mid)))
         from .estimators import features_from_snapshot, horizon_volatility_from_snapshot
+        from .aggressiveness import window_volatility
 
         self._refit_estimator(self.clock.now_ns())
-        expected_volatility = horizon_volatility_from_snapshot(job.snapshot) or 0.0
+        # Expected vol for the move window (the bar basis), falling back to the
+        # target-horizon vol -- keeps the decision engine's vol context on the
+        # same unit the signal bars were checked in.
+        expected_volatility = (
+            window_volatility(job.snapshot, signal.get("move_window_s"))
+            or horizon_volatility_from_snapshot(job.snapshot)
+            or 0.0
+        )
         estimate = self.estimator.predict(features_from_snapshot(job.snapshot))
         if estimate is None:
             expected_return = 0.0
@@ -378,6 +474,7 @@ class RolePipeline:
             "uncertainty": "",
             "reasoning_summary": reasoning,
             "deterministic": {
+                "signal": signal,
                 "role_outputs": role_outputs_payload,
                 "weights": weight_map,
                 "weight_version": weight_version,
@@ -417,7 +514,7 @@ class RolePipeline:
             self.stats.completed += 1
         self.stats.last_available_ns = completed
 
-    async def _run_role(self, job: SessionJob, role_id: str) -> RoleRun:
+    async def _run_role(self, job: SessionJob, role_id: str, signal: dict | None = None) -> RoleRun:
         from .models import Direction
         from .systemone import SystemOneRequest
 
@@ -433,6 +530,11 @@ class RolePipeline:
         data_notes = job.snapshot.get("data_notes", {}) if isinstance(job.snapshot, dict) else {}
 
         rendered = self.registry.render_role(role_id, job.snapshot, field_specs)
+        # WS6: one unit-consistent deterministic signal block (replaces the
+        # WS2 role_prompt_block on the live path). Uses the full snapshot so the
+        # move, window vol + spread are always present, regardless of which
+        # fields the role's minimal snapshot carries.
+        rendered = f"{rendered}\n\n{self.aggressiveness.signal_block(job.snapshot, signal)}"
         prompt_sha = self.registry.agent_prompt_hash(role_id, rendered) if hasattr(self.registry, "agent_prompt_hash") else __import__("hashlib").sha256(rendered.encode()).hexdigest()
         started_ns = self.clock.now_ns()
         client = self.systemone_client
@@ -506,8 +608,20 @@ class RolePipeline:
                 error=error,
                 raw_response=str(answer.raw) if answer else "",
                 parsed=None,
-                usage=None,
+                usage=(
+                    answer.raw.get("usage")
+                    if isinstance(getattr(answer, "raw", None), dict)
+                    and isinstance(answer.raw.get("usage"), dict)
+                    else None
+                ),
                 parse_status=parse_status,
+                request_id=(
+                    answer.raw.get("id")
+                    if isinstance(getattr(answer, "raw", None), dict)
+                    and isinstance(answer.raw.get("id"), str)
+                    else None
+                ),
+                prompt_bytes=len(rendered.encode("utf-8")),
             )
             if output is not None and output.role_id != role_id:
                 output.role_id = role_id
@@ -549,7 +663,200 @@ class RolePipeline:
             parse_status=parse_status,
         )
 
-    async def _run_integration(self, job, role_outputs, weight_map, aggregate):
+    async def _run_committee(self, job: SessionJob, signal: dict[str, Any] | None = None) -> list[RoleRun]:
+        """Batched role evaluation: one LLM call produces all role outputs.
+
+        Each role is evaluated independently and in isolation (per-role field
+        specs, per-role JSON object).  A committee-level failure fails every
+        role for this session -- there is deliberately no per-call fallback to
+        parallel mode, so single-vs-parallel A/B measurements stay unbiased.
+        """
+        from .config import canonical_json
+        from .models import ROLE_BATCH_OUTPUT_SCHEMA, RoleOutput
+
+        roles = self.config.enabled_roles
+        signal = signal if signal is not None else self.aggressiveness.signal_report(job.snapshot)
+        snapshot_json = canonical_json(job.snapshot)
+        role_common = (getattr(self.registry, "role_common_text", "") or "").strip()
+        role_texts = getattr(self.registry, "role_texts", {})
+        batch_entries = [{"role_id": role.id} for role in roles]
+        role_descriptions: list[str] = []
+        for role in roles:
+            role_cfg = next((r for r in self.config.roles if r.id == role.id), None)
+            field_paths = [f.path for f in (role_cfg.fields if role_cfg else [])]
+            fields_txt = ", ".join(field_paths) if field_paths else "(full snapshot)"
+            role_descriptions.append(
+                f"## Role: {role.id}\n\n"
+                f"{role_texts.get(role.id) or ''}\n\n"
+                f"Fields you may use (read only these from the shared snapshot; the other "
+                f"fields belong to the other lenses): {fields_txt}"
+            )
+
+        rendered = (
+            role_common
+            + f"\n\n# Committee of {len(roles)} specialist roles\n\n"
+            + "Evaluate every role below INDEPENDENTLY; never let one role's answer "
+              "influence another. Return ALL role outputs in ONE JSON object with an "
+              "`outputs` array: one entry per role, preserving its exact role_id. Do not "
+              "omit roles, do not invent roles.\n\n"
+            + f"## Fixed market snapshot (identical for every role)\n\n```json\n{snapshot_json}\n```\n\n"
+            + "\n\n".join(role_descriptions)
+            + "\n\n"
+            + self.aggressiveness.signal_block(job.snapshot, signal)
+            + "\nReturn exactly one JSON object: "
+              '{"outputs": [ ... one RoleOutput per role ... ]}. '
+              "Each RoleOutput echoes role_id exactly, with choice (UP/DOWN/NEUTRAL), "
+              "score (0..1), and a signals array (signal_id, condition, detected, "
+              "strength 0..1). Do not wrap the JSON in Markdown fences. Do not add "
+              "commentary outside the JSON object. Do not put literal double quotation "
+              "marks inside string values; paraphrase or escape them.\n"
+        )
+        prompt_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+        batch_meta = {"batch": batch_entries, "snapshot": job.snapshot}
+
+        from .llm import ChatRequest
+
+        request = ChatRequest(
+            messages=[
+                {"role": "system", "content": "You are the role-evaluation stage of a short-horizon directional prediction experiment."},
+                {"role": "user", "content": rendered},
+            ],
+            schema=ROLE_BATCH_OUTPUT_SCHEMA,
+            schema_name="role_batch",
+            temperature=self.config.llm.temperature,
+            max_tokens=self.config.llm.max_tokens,
+            purpose="role_batch",
+            metadata=batch_meta,
+        )
+
+        started_ns = self.clock.now_ns()
+        started_mono = time.monotonic()
+        semaphore = self._semaphore
+        response = None
+        timeout_s = self.config.llm.timeout_s
+        async with semaphore:
+            try:
+                response = await asyncio.wait_for(self.chat_client.complete(request), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                response = None
+
+        latency_ms = (time.monotonic() - started_mono) * 1000
+        started_ns2 = started_ns
+        finished_ns2 = self.clock.now_ns()
+
+        error = None
+        outputs_by_role: dict[str, RoleOutput] = {}
+        raw_text = response.raw_text if response is not None else ""
+        call_id = None
+        if response is not None:
+            parsed = response.parsed
+            parse_failed = False
+            if isinstance(parsed, dict):
+                for item in parsed.get("outputs") or []:
+                    if not isinstance(item, dict):
+                        parse_failed = True
+                        continue
+                    role_id = str(item.get("role_id") or "")
+                    if not role_id:
+                        parse_failed = True
+                        continue
+                    try:
+                        outputs_by_role[role_id] = RoleOutput.model_validate(item)
+                    except Exception:
+                        parse_failed = True
+            else:
+                parse_failed = True
+            completed_ns = self.clock.now_ns()
+            call_id = self.db.save_llm_call(
+                run_id=self.run_id,
+                session_id=job.session_id,
+                purpose="role_batch",
+                agent_id=None,
+                provider=self.chat_client.provider_name,
+                model=self.chat_client.model,
+                endpoint=self.chat_client.endpoint,
+                request_json=response.request_json or json.dumps(request.messages, ensure_ascii=False),
+                prompt_sha256=prompt_sha,
+                started_at_ns=started_ns2,
+                finished_at_ns=finished_ns2,
+                latency_ms=response.latency_ms,
+                attempt=1,
+                http_status=response.http_status,
+                success=(not parse_failed) and bool(outputs_by_role),
+                error=("committee parse/validation failure" if parse_failed else None),
+                raw_response=raw_text,
+                parsed=parsed if isinstance(parsed, dict) else None,
+                usage=response.usage,
+                parse_status="ok" if (not parse_failed) and bool(outputs_by_role) else "failed",
+                request_id=response.request_id,
+                prompt_bytes=len(rendered.encode("utf-8")),
+            )
+            if parse_failed:
+                error = "committee parse/validation failure"
+        else:
+            error = f"timeout after {timeout_s}s"
+            finished_ns2 = self.clock.now_ns()
+            call_id = self.db.save_llm_call(
+                run_id=self.run_id,
+                session_id=job.session_id,
+                purpose="role_batch",
+                agent_id=None,
+                provider=self.chat_client.provider_name,
+                model=self.chat_client.model,
+                endpoint=self.chat_client.endpoint,
+                request_json=json.dumps(request.messages, ensure_ascii=False),
+                prompt_sha256=prompt_sha,
+                started_at_ns=started_ns2,
+                finished_at_ns=finished_ns2,
+                latency_ms=latency_ms,
+                attempt=1,
+                http_status=None,
+                success=False,
+                error=error,
+                raw_response="",
+                parsed=None,
+                usage=None,
+                parse_status="failed",
+                request_id=None,
+                prompt_bytes=len(rendered.encode("utf-8")),
+            )
+            finished_ns2 = self.clock.now_ns()
+
+        completed_ns = self.clock.now_ns()
+        runs: list[RoleRun] = []
+        for index, role in enumerate(roles):
+            output = outputs_by_role.get(role.id)
+            if output is not None and output.role_id != role.id:
+                output.role_id = role.id
+            if output is not None:
+                status = "OK"
+                role_error = None
+                parse_status = "ok"
+            else:
+                status = "PARSE_FAILED" if response is not None else "FAILED"
+                role_error = error or ("committee response missing this role" if response is not None else error)
+                parse_status = "failed"
+            runs.append(
+                RoleRun(
+                    role_id=role.id,
+                    status=status,
+                    output=output,
+                    raw_output=raw_text,
+                    latency_ms=latency_ms,
+                    error=role_error,
+                    llm_call_id=call_id,
+                    prompt_sha256=prompt_sha,
+                    rendered_prompt=(rendered if index == 0 else None),
+                    started_at_ns=started_ns2,
+                    completed_at_ns=completed_ns,
+                    timed_out=response is None,
+                    parse_status=parse_status,
+                )
+            )
+        return runs
+
+    async def _run_integration(self, job, role_outputs, weight_map, aggregate, signal: dict | None = None):
+        signal = signal if signal is not None else self.aggressiveness.signal_report(job.snapshot)
         payload = {
             "role_outputs": role_outputs,
             "weights": weight_map,
@@ -558,22 +865,38 @@ class RolePipeline:
         rendered = (
             "You are the semantic aggregator. Python has already computed the "
             "authoritative weighted probabilities, directional score, participation, "
-            "neutral ratio, and directional agreement. Do not recompute or contradict "
-            "those numbers.\n\n"
+            "neutral ratio, and directional agreement, and the deterministic signal "
+            "bars below. Do not recompute or contradict those numbers.\n\n"
             "Your only job is to choose the final semantic direction: BUY, SELL, or HOLD. "
             "Rules:\n"
             "- You may choose HOLD even when directional_score is non-zero.\n"
             "- A non-zero directional_score is not proof of edge and must not force a trade.\n"
             "- Never invent an expected return; it is supplied separately or left disabled.\n"
             "- If data quality is synthetic/mixed or key fields are missing, prefer HOLD.\n"
-            "- If the role outputs conflict or participation is low, HOLD is acceptable.\n\n"
+            "- If the role outputs conflict or participation is low, HOLD is acceptable.\n"
+            "- The Deterministic Signal section carries a Python-computed candidate "
+            "direction. If its verdict is ELIGIBLE and at least one role output agrees "
+            "with that direction, you may adopt the candidate even when the other roles "
+            "are NEUTRAL; report candidate_accepted=true. You may still choose HOLD; in "
+            "that case set candidate_accepted=false and explain in reasoning_summary why "
+            "the qualitative evidence outweighs the deterministic candidate.\n"
+            "- If the verdict is NOT eligible, HOLD remains the reference call; adopt a "
+            "direction only on strong qualitative grounds and say so.\n\n"
             f"Deterministic aggregation and role outputs:\n{json.dumps(payload, sort_keys=True)}\n\n"
+            + self.aggressiveness.signal_block(job.snapshot, signal)
+            + "\n"
             "Return exactly one JSON object with decision (BUY/SELL/HOLD), confidence "
-            "(0..1), and reasoning_summary. Do not wrap it in Markdown fences. Do not add "
-            "commentary outside the JSON object."
+            "(0..1), candidate_accepted (true/false), and reasoning_summary. Do not "
+            "wrap it in Markdown fences. Do not add commentary outside the JSON object. "
+            "Do not put literal double quotation marks inside string values; paraphrase "
+            "or escape them.\n\n"
         )
+        integration_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
         request = ChatRequest(
-            messages=[{"role": "system", "content": rendered}],
+            messages=[
+                {"role": "system", "content": "You are the integration (final decision) stage of a short-horizon directional prediction experiment."},
+                {"role": "user", "content": rendered},
+            ],
             schema=INTEGRATION_OUTPUT_SCHEMA,
             schema_name="integration_decision",
             temperature=self.config.llm.temperature,
@@ -603,6 +926,8 @@ class RolePipeline:
             last_parse_status = getattr(response, "parse_status", "ok" if response.parsed else "failed")
             parsed = response.parsed
             validation_error = response.error
+            if isinstance(parsed, dict):
+                parsed = _coerce_integration_dict(parsed)
             if parsed is not None:
                 try:
                     output = IntegrationOutput.model_validate(parsed)
@@ -623,7 +948,7 @@ class RolePipeline:
                 model=self.chat_client.model,
                 endpoint=self.chat_client.endpoint,
                 request_json=response.request_json or json.dumps(request.messages, ensure_ascii=False),
-                prompt_sha256="",
+                prompt_sha256=integration_sha,
                 started_at_ns=call_started_ns,
                 finished_at_ns=call_finished_ns,
                 latency_ms=response.latency_ms,
@@ -635,6 +960,8 @@ class RolePipeline:
                 parsed=parsed,
                 usage=response.usage,
                 parse_status="ok" if validation_error is None and output is not None else "failed",
+                request_id=response.request_id,
+                prompt_bytes=len(rendered.encode("utf-8")),
             )
             if output is not None:
                 return last_text, output, last_call_id, None, (time.monotonic() - started) * 1000, "ok"

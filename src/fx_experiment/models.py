@@ -252,10 +252,10 @@ AGENT_OUTPUT_SCHEMA: dict[str, Any] = {
         "expected_return": {"type": "number", "minimum": -0.2, "maximum": 0.2},
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         "expected_volatility": {"type": "number", "minimum": 0, "maximum": 0.2},
-        "key_evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
-        "counter_evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
-        "invalidation_conditions": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
-        "reasoning_summary": {"type": "string", "maxLength": 2000},
+        "key_evidence": {"type": "array", "items": {"type": "string"}},
+        "counter_evidence": {"type": "array", "items": {"type": "string"}},
+        "invalidation_conditions": {"type": "array", "items": {"type": "string"}},
+        "reasoning_summary": {"type": "string"},
     },
 }
 
@@ -333,12 +333,40 @@ class RoleOutput(BaseModel):
         return self.model_dump(mode="json")
 
 
+def _truncate_to(value, limit: int):
+    """Clip overly long model-written strings to ``limit`` characters.
+
+    Wire schemas intentionally carry no length bounds (grammar size), so an
+    unbounded model can emit arbitrarily long text; rejecting the whole
+    output for a verbose-but-otherwise-valid answer is a waste of the call.
+    Raw text is always persisted in llm_calls, so clipping here loses
+    nothing.
+    """
+    if isinstance(value, str) and len(value) > limit:
+        return value[:limit]
+    return value
+
+
 class IntegrationOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     decision: Literal["BUY", "SELL", "HOLD"]
     confidence: float = 0.0
     reasoning_summary: str = Field(default="", max_length=4000)
+    # WS6: set by the integration when it (re)evaluates the Python-computed
+    # deterministic candidate against its qualitative reading of the roles.
+    candidate_accepted: bool | None = None
+    rejection_reason: str = Field(default="", max_length=2000)
+
+    @field_validator("reasoning_summary", mode="before")
+    @classmethod
+    def _truncate_reasoning_summary(cls, value: object) -> object:
+        return _truncate_to(value, 4000)
+
+    @field_validator("rejection_reason", mode="before")
+    @classmethod
+    def _truncate_rejection_reason(cls, value: object) -> object:
+        return _truncate_to(value, 2000)
 
     @field_validator("decision", mode="before")
     @classmethod
@@ -364,6 +392,11 @@ class PostEvaluationVerdict(BaseModel):
     signal_id: str
     verdict: Literal["YES", "NO", "UNVERIFIABLE"]
     evidence: str = Field(default="", max_length=2000)
+
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def _truncate_evidence(cls, value: object) -> object:
+        return _truncate_to(value, 2000)
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -391,6 +424,11 @@ class AuditOutput(BaseModel):
     proposals: list[WeightProposal] = Field(default_factory=list)
     reasoning_summary: str = Field(default="", max_length=4000)
 
+    @field_validator("reasoning_summary", mode="before")
+    @classmethod
+    def _truncate_reasoning_summary(cls, value: object) -> object:
+        return _truncate_to(value, 4000)
+
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
 
@@ -412,7 +450,7 @@ AUDIT_OUTPUT_SCHEMA: dict[str, Any] = {
                 },
             },
         },
-        "reasoning_summary": {"type": "string", "maxLength": 4000},
+        "reasoning_summary": {"type": "string"},
     },
 }
 
@@ -432,7 +470,7 @@ POST_EVALUATION_OUTPUT_SCHEMA: dict[str, Any] = {
                     "role_id": {"type": "string"},
                     "signal_id": {"type": "string"},
                     "verdict": {"type": "string", "enum": ["YES", "NO", "UNVERIFIABLE"]},
-                    "evidence": {"type": "string", "maxLength": 2000},
+                    "evidence": {"type": "string"},
                 },
             },
         },
@@ -443,11 +481,13 @@ POST_EVALUATION_OUTPUT_SCHEMA: dict[str, Any] = {
 INTEGRATION_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["decision", "confidence", "reasoning_summary"],
+    "required": ["decision", "confidence", "reasoning_summary", "candidate_accepted"],
     "properties": {
         "decision": {"type": "string", "enum": ["BUY", "SELL", "HOLD", "NEUTRAL"]},
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-        "reasoning_summary": {"type": "string", "maxLength": 4000},
+        "reasoning_summary": {"type": "string"},
+        "candidate_accepted": {"type": "boolean"},
+        "rejection_reason": {"type": "string"},
     },
 }
 
@@ -462,14 +502,13 @@ ROLE_OUTPUT_SCHEMA: dict[str, Any] = {
         "score": {"type": "number"},
         "signals": {
             "type": "array",
-            "maxItems": 50,
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["signal_id", "condition", "detected", "strength"],
                 "properties": {
                     "signal_id": {"type": "string"},
-                    "condition": {"type": "string", "maxLength": 500},
+                    "condition": {"type": "string"},
                     "detected": {"type": "boolean"},
                     "strength": {"type": "number", "minimum": 0, "maximum": 1},
                 },
@@ -477,6 +516,16 @@ ROLE_OUTPUT_SCHEMA: dict[str, Any] = {
         },
     },
 }
+
+ROLE_BATCH_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["outputs"],
+    "properties": {
+        "outputs": {"type": "array", "items": ROLE_OUTPUT_SCHEMA},
+    },
+}
+
 
 
 AGGREGATOR_OUTPUT_SCHEMA: dict[str, Any] = {
@@ -499,10 +548,10 @@ AGGREGATOR_OUTPUT_SCHEMA: dict[str, Any] = {
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
         "expected_volatility": {"type": "number", "minimum": 0, "maximum": 0.2},
         "agreement": {"type": "number", "minimum": 0, "maximum": 1},
-        "consensus_evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 30},
-        "conflicting_evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 30},
-        "uncertainty": {"type": "string", "maxLength": 2000},
-        "reasoning_summary": {"type": "string", "maxLength": 2000},
+        "consensus_evidence": {"type": "array", "items": {"type": "string"}},
+        "conflicting_evidence": {"type": "array", "items": {"type": "string"}},
+        "uncertainty": {"type": "string"},
+        "reasoning_summary": {"type": "string"},
     },
 }
 
@@ -522,6 +571,7 @@ class LLMResponse:
     parse_status: str = "ok"
     """One of 'ok', 'failed', 'empty'."""
     parse_ok: bool = True
+    request_id: str | None = None
 
 
 @dataclass(slots=True)

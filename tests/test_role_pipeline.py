@@ -10,6 +10,33 @@ from fx_experiment.prompts import PromptRegistry
 from fx_experiment.role_pipeline import RolePipeline
 
 
+class _GarbageCommitteeClient(FakeChatClient):
+    async def complete(self, request):
+        if request.purpose != "role_batch":
+            return await super().complete(request)
+        return LLMResponse(
+            raw_text="committee says everything is bullish, no JSON here",
+            parsed=None,
+            parse_status="failed",
+            parse_ok=False,
+            error="empty or invalid JSON content",
+            latency_ms=1.0,
+            model=self.model,
+        )
+
+
+def _single_batch_config(tmp_path, config_data):
+    import yaml
+
+    from fx_experiment.config import load_config
+
+    data = dict(config_data)
+    data["prediction"] = {**config_data["prediction"], "roles_batch": "single"}
+    path = tmp_path / "committee.yaml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return load_config(path)
+
+
 class _GarbageIntegrationClient(FakeChatClient):
     async def complete(self, request):
         if request.purpose != "integration":
@@ -160,6 +187,68 @@ async def test_aggregator_parse_failure_yields_hold(config, db, quote_factory, h
     assert calls and all(call["parse_status"] == "failed" for call in calls)
 
 
+async def test_committee_mode_produces_role_outputs(config_data, db, tmp_path, quote_factory, history_factory):
+    cfg = _single_batch_config(tmp_path, config_data)
+    client = FakeChatClient(cfg.llm, seed=cfg.run.seed)
+    pipeline = _make_pipeline(cfg, db, client)
+    try:
+        origin = now_ns()
+        target = origin + 5_000_000_000
+        snapshot = _snapshot(cfg, quote_factory, history_factory, origin=origin, target=target)
+        await pipeline.start()
+        session_id = pipeline.enqueue(origin_ns=origin, target_ns=target, snapshot=snapshot, captured_at_ns=origin)
+        assert session_id is not None
+        assert await pipeline.wait_idle(timeout_s=10.0)
+    finally:
+        await pipeline.stop()
+        await client.close()
+
+    outputs = db.get_role_outputs(session_id)
+    assert len(outputs) == 8
+    assert all(o["status"] == "OK" for o in outputs)
+    role_batch_calls = db._rows("SELECT * FROM llm_calls WHERE purpose='role_batch'")
+    assert len(role_batch_calls) == 1
+    assert role_batch_calls[0]["success"] == 1
+    assert "role" not in {c["purpose"] for c in db._rows("SELECT DISTINCT purpose FROM llm_calls")}
+
+
+async def test_committee_failure_fails_session_without_parallel_fallback(
+    config_data, db, tmp_path, quote_factory, history_factory
+):
+    cfg = _single_batch_config(tmp_path, config_data)
+    client = _GarbageCommitteeClient(cfg.llm, seed=cfg.run.seed)
+    pipeline = _make_pipeline(cfg, db, client)
+    try:
+        origin = now_ns()
+        target = origin + 5_000_000_000
+        snapshot = _snapshot(cfg, quote_factory, history_factory, origin=origin, target=target)
+        await pipeline.start()
+        session_id = pipeline.enqueue(origin_ns=origin, target_ns=target, snapshot=snapshot, captured_at_ns=origin)
+        assert session_id is not None
+        assert await pipeline.wait_idle(timeout_s=10.0)
+    finally:
+        await pipeline.stop()
+        await client.close()
+
+    # The single batched call is recorded and failed; no per-role fallback ran.
+    role_batch_calls = db._rows("SELECT * FROM llm_calls WHERE purpose='role_batch'")
+    assert len(role_batch_calls) == 1
+    assert role_batch_calls[0]["success"] == 0
+    assert not db._rows("SELECT id FROM llm_calls WHERE purpose='role'")
+    assert not db._rows("SELECT id FROM llm_calls WHERE purpose='integration'")
+
+    # All-fail sessions short-circuit before aggregation; the failed role
+    # outputs are persisted for audit alongside the FAILED session row.
+    outputs = db.get_role_outputs(session_id)
+    assert len(outputs) == 8
+    assert all(o["status"] != "OK" for o in outputs)
+    assert db.count_sessions("run_test") == {"FAILED": 1}
+    session = db._row("SELECT status, error FROM agent_sessions WHERE id=?", (session_id,))
+    assert session["status"] == "FAILED"
+    assert "0 of 8" in session["error"]
+    assert db.get_aggregated_predictions("run_test") == []
+
+
 async def test_role_pipeline_initial_weight_version(config, db, role_pipeline):
     w = db.get_latest_role_weight("run_test")
     assert w is not None
@@ -239,3 +328,37 @@ async def test_refit_estimator_below_minimum_stays_unready(config, db):
     finally:
         await pipeline.stop()
         await client.close()
+
+async def test_deterministic_signal_propagates(config, db, quote_factory, history_factory, role_pipeline):
+    """WS6: the signal is computed once per session and reaches every role prompt,
+    the integration prompt, and the persisted deterministic audit dict."""
+    from fx_experiment.aggressiveness import DEFAULT_PROFILES
+
+    origin = now_ns()
+    target = origin + 5_000_000_000
+    snapshot = _snapshot(config, quote_factory, history_factory, origin=origin, target=target)
+    await role_pipeline.start()
+    session_id = role_pipeline.enqueue(origin_ns=origin, target_ns=target, snapshot=snapshot, captured_at_ns=origin)
+    assert session_id is not None
+    assert await role_pipeline.wait_idle(timeout_s=10.0)
+
+    expected = DEFAULT_PROFILES[config.aggressiveness.level].signal_report(snapshot)
+
+    # Persisted on the prediction for audit/replay.
+    preds = db.get_aggregated_predictions("run_test")
+    assert len(preds) == 1
+    import json
+
+    assert json.loads(preds[0]["deterministic_json"])["signal"] == expected
+
+    # Injected verbatim into every role prompt and the integration prompt.
+    rows = db._rows(
+        "SELECT purpose, request_json FROM llm_calls WHERE session_id=? AND purpose IN ('role', 'integration')",
+        (session_id,),
+    )
+    assert len(rows) == 9, rows
+    for row in rows:
+        assert "Deterministic Signal" in row["request_json"]
+    # All eight role prompts carry the identical block (one computation per session).
+    role_blocks = [r["request_json"].split("## Deterministic Signal")[1] for r in rows if r["purpose"] == "role"]
+    assert all(b == role_blocks[0] for b in role_blocks)

@@ -32,6 +32,7 @@ experiment_app = typer.Typer(no_args_is_help=True, help="Run, start, stop, and i
 portfolio_app = typer.Typer(no_args_is_help=True, help="Inspect paper-trading accounts.")
 results_app = typer.Typer(no_args_is_help=True, help="Metrics, tables, comparisons, and exports.")
 replay_app = typer.Typer(no_args_is_help=True, help="Replay recorded decisions and trades.")
+models_app = typer.Typer(no_args_is_help=True, help="Test System One models against snapshots.")
 db_app = typer.Typer(no_args_is_help=True, help="Database maintenance.")
 
 app.add_typer(config_app, name="config")
@@ -42,6 +43,7 @@ app.add_typer(experiment_app, name="experiment")
 app.add_typer(portfolio_app, name="portfolio")
 app.add_typer(results_app, name="results")
 app.add_typer(replay_app, name="replay")
+app.add_typer(models_app, name="models")
 app.add_typer(db_app, name="db")
 
 console = Console()
@@ -465,6 +467,11 @@ async def _foreground_monitor(service: Any, interval_s: float = 5.0) -> None:
     """Print compact runtime status while a foreground experiment is attached."""
     started = time.monotonic()
     while True:
+        try:
+            if service.stop_requested():
+                return
+        except Exception:
+            return
         await asyncio.sleep(interval_s)
         try:
             snapshot = service.status()
@@ -524,7 +531,7 @@ def experiment_run(
     cfg = _load(config)
     show_progress = progress if progress is not None else sys.stdout.isatty()
 
-    async def main() -> str:
+    async def main() -> tuple[str, str]:
         from .service import ExperimentService
 
         service = ExperimentService(cfg, run_id=run_id, duration_s=duration)
@@ -550,14 +557,21 @@ def experiment_run(
                 monitor.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await monitor
-        return service.run_id
+        return service.run_id, service.stop_reason
 
     try:
-        finished_id = asyncio.run(main())
+        finished_id, stop_reason = asyncio.run(main())
     except KeyboardInterrupt:
         typer.echo("interrupted", err=True)
         raise typer.Exit(130)
-    console.print(f"run finished: {finished_id}")
+    if stop_reason == "duration_elapsed":
+        console.print(f"run finished: {finished_id}")
+    else:
+        typer.echo(f"run stopped: {finished_id} (stop_reason={stop_reason})", err=True)
+        if stop_reason.split("_")[0] in {"sigint", "sigterm"}:
+            raise typer.Exit(130)
+        if stop_reason == "background_loop_error":
+            raise typer.Exit(1)
 
 
 @experiment_app.command("start")
@@ -769,6 +783,33 @@ def results_summary(
         f"aggregator p50/p95: {_fmt(metrics['predictions']['aggregator_latency_ms']['p50'])} / "
         f"{_fmt(metrics['predictions']['aggregator_latency_ms']['p95'])} ms"
     )
+    llm = metrics.get("llm") or {}
+    purpose_rows = [
+        [
+            purpose,
+            str(b["calls"]),
+            f"{_fmt((b.get('latency_ms') or {}).get('p50'))}/{_fmt((b.get('latency_ms') or {}).get('p95'))}",
+            str(b.get("input_tokens", 0)),
+            str(b.get("output_tokens", 0)),
+            f"{b.get('cached_input_pct', 0.0)}%",
+            str(b.get("failed", 0)),
+        ]
+        for purpose, b in sorted((llm.get("by_purpose") or {}).items())
+    ]
+    if purpose_rows:
+        console.print(
+            _table(
+                "LLM usage (in/out tokens)",
+                ["purpose", "calls", "p50/p95 ms", "in tok", "out tok", "cached", "failed"],
+                purpose_rows,
+            )
+        )
+        console.print(
+            f"totals: in={llm.get('total_input_tokens', 0)} out={llm.get('total_output_tokens', 0)} "
+            f"cached={llm.get('cached_input_tokens', 0)} ({llm.get('cached_input_pct', 0.0)}%) "
+            f"calls_with_usage={llm.get('usage_coverage_pct', 0.0)}% "
+            f"parse_failed={llm.get('parse_failed_calls', 0)}"
+        )
     eval_rows = []
     for horizon, values in sorted(metrics["predictions"]["eval_by_horizon"].items()):
         eval_rows.append(
@@ -1036,6 +1077,113 @@ def replay_run(
     console.print(f"trades: {len(db.get_trade_results(rid))}")
 
 
+@replay_app.command("inference")
+def replay_inference(
+    source_run_id: str = typer.Option(..., "--source-run-id", help="Run whose stored snapshots to replay."),
+    config: str | None = typer.Option(None, "--config", "-c", help="Override config; default: the source run's own stored config."),
+    max_sessions: int | None = typer.Option(None, "--max-sessions", help="Replay only the first N snapshots (by origin, oldest first)."),
+    roles_batch: str | None = typer.Option(None, "--roles-batch", help="Override the replayed config: parallel or single."),
+    integration_payload: str | None = typer.Option(None, "--integration-payload", help="Override the replayed config: full or slim."),
+) -> None:
+    """Replay stored snapshots through the live pipeline (offline, no orders)."""
+    from .snapshot_replay import SnapshotReplayRunner
+
+    if config is None:
+        # Not locating the source across databases by magic; use the default.
+        cfg = _load(DEFAULT_CONFIG)
+    else:
+        cfg = _load(config)
+    db = _db(cfg)
+    if db.get_run(source_run_id) is None:
+        typer.echo(f"source run not found in this database; check -c ({config or DEFAULT_CONFIG})", err=True)
+        raise typer.Exit(1)
+
+    if roles_batch is not None and roles_batch not in ("parallel", "single"):
+        typer.echo("--roles-batch must be 'parallel' or 'single'", err=True)
+        raise typer.Exit(1)
+    if integration_payload is not None and integration_payload not in ("full", "slim"):
+        typer.echo("--integration-payload must be 'full' or 'slim'", err=True)
+        raise typer.Exit(1)
+
+    runner = SnapshotReplayRunner(cfg, db, source_run_id)
+
+    async def _go() -> str:
+        return await runner.run(
+            max_sessions=max_sessions,
+            roles_batch=roles_batch,
+            integration_payload=integration_payload,
+            config_path=config,
+        )
+
+    try:
+        replay_id = asyncio.run(_go())
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1)
+    typer.echo(f"replay complete: {replay_id} (source {source_run_id})")
+
+
+@results_app.command("replay-compare")
+def results_replay_compare(
+    config: str = typer.Option(DEFAULT_CONFIG, "--config", "-c"),
+    source_run_id: str = typer.Option(..., "--source-run-id"),
+    replay_run_id: str = typer.Option(..., "--replay-run-id"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compare a snapshot replay against its source run.
+
+    Reports directional participation, candidate accept/reject rates, accuracy
+    and net returns (matured horizons only, costs included), latency, and token
+    costs for both runs.  Usage: requires the config that opens the database
+    holding both runs.
+    """
+    from .replay_compare import compare_replay
+
+    cfg = _load(config)
+    db = _db(cfg)
+    try:
+        report = compare_replay(
+            db,
+            source_run_id=source_run_id,
+            replay_run_id=replay_run_id,
+            source_cfg=cfg,
+            replay_cfg=cfg,
+        )
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1)
+    if json_output:
+        typer.echo(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+        return
+
+    def _accept(label: str, block: dict) -> None:
+        acc = block.get("acceptance") or {}
+        typer.echo(
+            f"  {label}: eligible={acc.get('eligible', 0)} accepted={acc.get('accepted', 0)} "
+            f"rejected={acc.get('rejected', 0)} participation_mean={_fmt(block.get('directional_participation_mean'), 3)}"
+        )
+
+    typer.echo(f"matched points: {report['points']}")
+    for label in ("source", "replay"):
+        block = report[label]
+        typer.echo(f"{label} {report[label + '_run_id']}")
+        _accept(" ", block)
+        typer.echo(
+            f"  llm: calls={block['llm_calls']} failures={block['llm_failures_total']} "
+            f"p50={_fmt(block.get('llm_latency_p50_ms'))}ms p95={_fmt(block.get('llm_latency_p95_ms'))}ms "
+            f"tokens_in={block['input_tokens']} out={block['output_tokens']} cached={block['cached_input_tokens']} "
+            f"({block['usage_coverage_pct']}% usage coverage)"
+        )
+    for label in ("source", "replay"):
+        typer.echo(f"{label} evaluation (matured only):")
+        for horizon, stats in sorted((report["evaluation"][label]).items(), key=lambda item: int(item[0])):
+            typer.echo(
+                f"  horizon={horizon}s n={stats['n']} acc={_fmt(stats.get('direction_accuracy'), 4)} "
+                f"mean_return={_fmt(stats.get('mean_realized_return'), 6)} "
+                f"net_return={_fmt((report['net_returns'][label].get(horizon) or {}).get('mean_net_return'), 6)}"
+            )
+
+
 @replay_app.command("list")
 def replay_list(
     config: str = typer.Option(DEFAULT_CONFIG, "--config", "-c"),
@@ -1052,6 +1200,83 @@ def replay_list(
             [[r["id"], r["source_run_id"], r["mode"], r["latency_mode"], r["status"], r["started_at_ns"]] for r in rows],
         )
     )
+
+
+# --------------------------------------------------------------------------- #
+# System One model sweeps
+# --------------------------------------------------------------------------- #
+
+@models_app.command("sweep")
+def models_sweep(
+    source_run_id: str = typer.Option(..., "--source-run-id", help="Run whose stored snapshots to replay."),
+    config: str | None = typer.Option(None, "--config", "-c", help="Override config; default: auto-detect the DB holding the source run."),
+    models: str | None = typer.Option(None, "--models", help="Comma-separated model ids to test (skips interactive selection)."),
+    base_url: str | None = typer.Option(None, "--base-url", help="Override the System One endpoint used for model discovery."),
+    max_sessions: int | None = typer.Option(None, "--max-sessions", help="Replay only the first N snapshots (oldest-first)."),
+    output: Path | None = typer.Option(None, "--output", help="Report path (markdown); also writes a sibling .json."),
+    strict: bool = typer.Option(False, "--strict", help="Exit non-zero if any candidate is rejected/fails."),
+) -> None:
+    """Probe System One models against stored snapshots and compare metrics."""
+    import asyncio
+    import sqlite3 as _sqlite3
+
+    from .model_sweep import sweep_models
+    from .storage import Database
+
+    def _find_source_db(run_id: str) -> _Path | None:
+        matches = []
+        for path in sorted(_Path("var").glob("*.sqlite*")):
+            try:
+                conn = _sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                row = conn.execute(
+                    "SELECT 1 FROM experiment_runs WHERE id=? LIMIT 1", (run_id,)
+                ).fetchone()
+                conn.close()
+                if row:
+                    matches.append(path)
+            except _sqlite3.Error:
+                continue
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    if config is not None:
+        cfg = _load(config)
+        db = Database(cfg.db_path())
+        config_path = config
+    else:
+        db_path = _find_source_db(source_run_id)
+        if db_path is None:
+            typer.echo(
+                f"error: source run {source_run_id} not found in var/*.sqlite3; check --source-run-id or pass --config",
+                err=True,
+            )
+            raise typer.Exit(1)
+        cfg = None
+        db = Database(db_path)
+        config_path = None
+
+    candidate_ids: list[str] | None = None
+    if models:
+        candidate_ids = [m.strip() for m in models.split(",") if m.strip()]
+        if not candidate_ids:
+            typer.echo("error: --models given but no ids parsed", err=True)
+            raise typer.Exit(1)
+
+    exit_code = asyncio.run(
+        sweep_models(
+            cfg,
+            db,
+            source_run_id=source_run_id,
+            config_path=config_path,
+            models=candidate_ids,
+            max_sessions=max_sessions,
+            output=output,
+            strict=strict,
+            base_url=base_url,
+        )
+    )
+    raise typer.Exit(exit_code)
 
 
 # --------------------------------------------------------------------------- #

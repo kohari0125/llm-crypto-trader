@@ -391,7 +391,10 @@ class PredictionPipeline:
         prompt_sha = self.registry.agent_prompt_hash(agent_id, rendered)
         started_ns = self.clock.now_ns()
         request = ChatRequest(
-            messages=[{"role": "system", "content": rendered}],
+            messages=[
+                {"role": "system", "content": "You are a market analyst in a short-horizon directional prediction experiment."},
+                {"role": "user", "content": rendered},
+            ],
             schema=AGENT_OUTPUT_SCHEMA,
             schema_name="agent_prediction",
             temperature=self.config.llm.temperature,
@@ -456,6 +459,8 @@ class PredictionPipeline:
                 raw_response=response.raw_text,
                 parsed=parsed,
                 usage=response.usage,
+                request_id=response.request_id,
+                prompt_bytes=len(rendered.encode("utf-8")),
             )
             error = validation_error
             if success:
@@ -592,7 +597,10 @@ class PredictionPipeline:
     ) -> tuple[str, AggregatorOutput | None, int | None, str | None, float]:
         rendered = self.registry.render_aggregator(payload)
         request = ChatRequest(
-            messages=[{"role": "system", "content": rendered}],
+            messages=[
+                {"role": "system", "content": "You are the aggregation stage of a short-horizon directional prediction experiment."},
+                {"role": "user", "content": rendered},
+            ],
             schema=AGGREGATOR_OUTPUT_SCHEMA,
             schema_name="aggregated_prediction",
             temperature=self.config.aggregator.temperature,
@@ -658,6 +666,8 @@ class PredictionPipeline:
                 raw_response=response.raw_text,
                 parsed=parsed,
                 usage=response.usage,
+                request_id=response.request_id,
+                prompt_bytes=len(rendered.encode("utf-8")),
             )
             if output is not None:
                 # Numeric aggregates are authoritative and computed in code.

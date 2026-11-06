@@ -162,7 +162,13 @@ class AggregatorConfig(BaseModel):
 class PromptConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # Shared framing for the legacy analyst pipeline (agents/*).
     common: str = "agents/_common.md"
+    # Shared framing for the refreshed role pipeline (roles/*). Kept separate
+    # from ``common`` so the asset-specific legacy BTCUSD prompt (its "neutral
+    # by default" bias) is *not* injected into the role prompt, where it would
+    # cancel out the Aggressiveness thresholds.
+    role_common: str = "roles/_role_common.md"
 
 
 class DecisionConfig(BaseModel):
@@ -189,6 +195,11 @@ class DecisionConfig(BaseModel):
     estimator_min_samples: int = 30
     estimator_alpha: float = 1.0
     min_real_fraction: float = 0.5
+    # When trading is disabled, the TRADING_DISABLED gate short-circuits before
+    # consulting System One; submitting anyway costs one local-model call per
+    # decision tick with zero information value. Keep False for live runs;
+    # enable only for research/measurement of the gate itself.
+    systemone_measurement_mode: bool = False
 
     @field_validator("timeout_ms", "max_answer_age_ms", "min_interval_ms")
     @classmethod
@@ -358,6 +369,38 @@ class PredictionConfig(BaseModel):
     store_rendered_prompts: bool = True
     neutral_accuracy_threshold: float = 0.0
     pipeline_mode: Literal["legacy", "refreshed"] = "legacy"
+    # WS6+: "full" sends every role's structured output to the integration
+    # prompt; "slim" sends only role_id/choice/score/weight per role.
+    integration_payload: Literal["full", "slim"] = "full"
+    # WS6+: "parallel" fans out one LLM call per role; "single" asks for all
+    # role outputs in one batched committee call (line-by-line parity).
+    roles_batch: Literal["parallel", "single"] = "parallel"
+
+
+class AggressivenessConfig(BaseModel):
+    """Prediction-sensitivity policy for the refreshed (roles) pipeline.
+
+    ``level`` selects one of the three built-in vol/spread-normalized profiles
+    (see :mod:`fx_experiment.aggressiveness`).  This affects *how readily the
+    prediction layer calls UP/DOWN vs NEUTRAL/HOLD* only; it never alters the
+    trading gates (edge, execution confidence, spread, reliability,
+    ``trading_enabled``).  ``profiles`` lets an experiment override individual
+    coefficients per level without code changes.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    level: Literal["conservative", "balanced", "aggressive"] = "balanced"
+    profiles: dict[str, dict[str, float]] = Field(default_factory=dict)
+
+    @field_validator("profiles")
+    @classmethod
+    def _known_levels(cls, value: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
+        allowed = {"conservative", "balanced", "aggressive"}
+        for name in value:
+            if name not in allowed:
+                raise ValueError(f"unknown aggressiveness profile: {name!r}")
+        return value
 
 
 class ExperimentConfig(BaseModel):
@@ -369,6 +412,7 @@ class ExperimentConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     prompts: PromptConfig = Field(default_factory=PromptConfig)
     aggregator: AggregatorConfig = Field(default_factory=AggregatorConfig)
+    aggressiveness: AggressivenessConfig = Field(default_factory=AggressivenessConfig)
     decision: DecisionConfig = Field(default_factory=DecisionConfig)
     role_weight: RoleWeightConfig = Field(default_factory=RoleWeightConfig)
     trading: TradingConfig = Field(default_factory=TradingConfig)
@@ -390,10 +434,13 @@ class ExperimentConfig(BaseModel):
             RoleConfig(
                 id="R1_momentum", prompt="roles/R1_momentum.md", initial_weight=1.0,
                 fields=[
+                    RoleFieldSpec(name="Horizon volatility", path="indicators.horizon_volatility"),
                     RoleFieldSpec(name="0.5s return", path="returns.0.5s"),
                     RoleFieldSpec(name="1s return", path="returns.1s"),
                     RoleFieldSpec(name="5s return", path="returns.5s"),
                     RoleFieldSpec(name="15s return", path="returns.15s"),
+                    RoleFieldSpec(name="60s return", path="returns.60s"),
+                    RoleFieldSpec(name="Spread pips", path="quote.spread_pips"),
                     RoleFieldSpec(name="High 60", path="indicators.high_60"),
                     RoleFieldSpec(name="Low 60", path="indicators.low_60"),
                 ],
@@ -402,8 +449,10 @@ class ExperimentConfig(BaseModel):
             RoleConfig(
                 id="R2_mean_reversion", prompt="roles/R2_mean_reversion.md", initial_weight=1.0,
                 fields=[
+                    RoleFieldSpec(name="Horizon volatility", path="indicators.horizon_volatility"),
                     RoleFieldSpec(name="5s return", path="returns.5s"),
                     RoleFieldSpec(name="60s return", path="returns.60s"),
+                    RoleFieldSpec(name="Spread pips", path="quote.spread_pips"),
                     RoleFieldSpec(name="Bollinger upper", path="indicators.bollinger20.upper"),
                     RoleFieldSpec(name="Bollinger middle", path="indicators.bollinger20.middle"),
                     RoleFieldSpec(name="Bollinger lower", path="indicators.bollinger20.lower"),
@@ -416,7 +465,9 @@ class ExperimentConfig(BaseModel):
             RoleConfig(
                 id="R3_trend", prompt="roles/R3_trend.md", initial_weight=1.0,
                 fields=[
+                    RoleFieldSpec(name="Horizon volatility", path="indicators.horizon_volatility"),
                     RoleFieldSpec(name="60s return", path="returns.60s"),
+                    RoleFieldSpec(name="Spread pips", path="quote.spread_pips"),
                     RoleFieldSpec(name="SMA20", path="indicators.sma20"),
                     RoleFieldSpec(name="SMA50", path="indicators.sma50"),
                     RoleFieldSpec(name="MACD line", path="indicators.macd.line"),
@@ -427,6 +478,8 @@ class ExperimentConfig(BaseModel):
             RoleConfig(
                 id="R4_volatility", prompt="roles/R4_volatility.md", initial_weight=1.0,
                 fields=[
+                    RoleFieldSpec(name="Horizon volatility", path="indicators.horizon_volatility"),
+                    RoleFieldSpec(name="60s return", path="returns.60s"),
                     RoleFieldSpec(name="Realized vol 5s", path="indicators.realized_volatility.5"),
                     RoleFieldSpec(name="Realized vol 15s", path="indicators.realized_volatility.15"),
                     RoleFieldSpec(name="Realized vol 60s", path="indicators.realized_volatility.60"),
@@ -439,6 +492,9 @@ class ExperimentConfig(BaseModel):
             RoleConfig(
                 id="R5_market_structure", prompt="roles/R5_market_structure.md", initial_weight=1.0,
                 fields=[
+                    RoleFieldSpec(name="Horizon volatility", path="indicators.horizon_volatility"),
+                    RoleFieldSpec(name="60s return", path="returns.60s"),
+                    RoleFieldSpec(name="Spread pips", path="quote.spread_pips"),
                     RoleFieldSpec(name="High 60", path="indicators.high_60"),
                     RoleFieldSpec(name="Low 60", path="indicators.low_60"),
                     RoleFieldSpec(name="Bollinger upper", path="indicators.bollinger20.upper"),
@@ -451,6 +507,8 @@ class ExperimentConfig(BaseModel):
             RoleConfig(
                 id="R6_volume_liquidity", prompt="roles/R6_volume_liquidity.md", initial_weight=1.0,
                 fields=[
+                    RoleFieldSpec(name="Horizon volatility", path="indicators.horizon_volatility"),
+                    RoleFieldSpec(name="60s return", path="returns.60s"),
                     RoleFieldSpec(name="Mid price", path="quote.mid"),
                     RoleFieldSpec(name="Spread pips", path="quote.spread_pips"),
                     RoleFieldSpec(name="Tick volume", path="quote.volume"),
@@ -463,9 +521,11 @@ class ExperimentConfig(BaseModel):
             RoleConfig(
                 id="R7_contrarian", prompt="roles/R7_contrarian.md", initial_weight=1.0,
                 fields=[
+                    RoleFieldSpec(name="Horizon volatility", path="indicators.horizon_volatility"),
                     RoleFieldSpec(name="5s return", path="returns.5s"),
                     RoleFieldSpec(name="15s return", path="returns.15s"),
                     RoleFieldSpec(name="60s return", path="returns.60s"),
+                    RoleFieldSpec(name="Spread pips", path="quote.spread_pips"),
                     RoleFieldSpec(name="RSI14", path="indicators.rsi14"),
                     RoleFieldSpec(name="Price position 60", path="indicators.price_position_60"),
                 ],
@@ -474,6 +534,8 @@ class ExperimentConfig(BaseModel):
             RoleConfig(
                 id="R8_risk", prompt="roles/R8_risk.md", initial_weight=1.0,
                 fields=[
+                    RoleFieldSpec(name="Horizon volatility", path="indicators.horizon_volatility"),
+                    RoleFieldSpec(name="60s return", path="returns.60s"),
                     RoleFieldSpec(name="Spread pips", path="quote.spread_pips"),
                     RoleFieldSpec(name="Quote age ms", path="quote.age_ms"),
                     RoleFieldSpec(name="Realized vol 5s", path="indicators.realized_volatility.5"),
@@ -531,6 +593,9 @@ class ExperimentConfig(BaseModel):
 
     def common_prompt_path(self) -> Path:
         return self._resolve(self.prompts.common, self.config_dir)
+
+    def role_common_prompt_path(self) -> Path:
+        return self._resolve(self.prompts.role_common, self.config_dir)
 
     def aggregator_prompt_path(self) -> Path:
         return self._resolve(self.aggregator.prompt, self.config_dir)
@@ -612,6 +677,10 @@ def load_config(path: str | Path) -> ExperimentConfig:
     common = config.common_prompt_path()
     if not common.is_file():
         missing.append(f"common prompt: {common}")
+    if config.prediction.pipeline_mode == "refreshed":
+        role_common = config.role_common_prompt_path()
+        if not role_common.is_file():
+            missing.append(f"role common prompt: {role_common}")
     agg = config.aggregator_prompt_path()
     if not agg.is_file():
         missing.append(f"aggregator prompt: {agg}")

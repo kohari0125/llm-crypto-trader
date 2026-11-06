@@ -2,8 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import resource
+import signal
+import sys
 import time
+
+# Hard wall-clock budgets for the *optional* LLM work done during shutdown.
+# The mandatory final phase (heartbeat + STOPPED status + db close) always
+# runs; a slow/hung local model during post-evaluation must not indefinitely
+# delay an operator-initiated stop.
+SHUTDOWN_POST_EVAL_BUDGET_S = 10.0
+SHUTDOWN_AUDIT_BUDGET_S = 5.0
 from collections import deque
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -18,7 +28,7 @@ from .audit import AuditService, WeightManager
 from .evaluation import Evaluator
 from .post_evaluation import PostEvaluationService
 from .indicators import CandleBuilder, build_snapshot
-from .llm import ChatClient, make_chat_client
+from .llm import ChatClient, make_chat_client, make_llm_attempt_recorder
 from .market import MarketAdapter, make_market_adapter
 from .models import Candle, Quote, now_ns
 from .prediction import PredictionPipeline
@@ -61,7 +71,11 @@ class ExperimentService:
         self.duration_s = duration_s if duration_s is not None else config.run.duration_s
         self.db = Database(config.db_path())
         self.registry = PromptRegistry.load(config)
-        self.chat_client: ChatClient = make_chat_client(config.llm, seed=config.run.seed)
+        self.chat_client: ChatClient = make_chat_client(
+            config.llm,
+            seed=config.run.seed,
+            recorder=make_llm_attempt_recorder(self.db, self.run_id),
+        )
         self.systemone_client = make_systemone_client(config.decision, seed=config.run.seed)
         self.market: MarketAdapter = make_market_adapter(config)
         self.broker = PaperBroker(config, self.db, self.run_id)
@@ -111,6 +125,7 @@ class ExperimentService:
         self._candle_builder = CandleBuilder(config.market.symbol, config.time.candle_interval_s)
         self._stop_event = asyncio.Event()
         self._stop_reason = "stopped"
+        self._user_stop_count = 0
         self._market_status = "UNKNOWN"
         self._market_closed = False
         self._stale_reported = False
@@ -425,18 +440,22 @@ class ExperimentService:
                     and prediction.available_at_ns <= now < prediction.target_ns
                 )
                 if active and prediction is not None:
-                    state = self.decision_engine.build_systemone_state(
-                        prediction=prediction,
-                        quote=quote,
-                        ticks=list(self._recent_ticks),
-                        at_ns=now,
-                        account=self.broker.accounts["C"],
-                    )
-                    self.systemone_worker.submit(
-                        state=state,
-                        prediction_id=prediction.id,
-                        context_hash=sha256_text(canonical_json(state)),
-                    )
+                    if (
+                        self.config.decision.trading_enabled
+                        or self.config.decision.systemone_measurement_mode
+                    ):
+                        state = self.decision_engine.build_systemone_state(
+                            prediction=prediction,
+                            quote=quote,
+                            ticks=list(self._recent_ticks),
+                            at_ns=now,
+                            account=self.broker.accounts["C"],
+                        )
+                        self.systemone_worker.submit(
+                            state=state,
+                            prediction_id=prediction.id,
+                            context_hash=sha256_text(canonical_json(state)),
+                        )
                 for strategy in ("A", "B", "C"):
                     try:
                         self.decision_engine.decide_and_execute(
@@ -593,6 +612,21 @@ class ExperimentService:
             except asyncio.TimeoutError:
                 continue
 
+    POST_EVAL_INTERVAL_S = 300.0
+
+    async def _post_evaluation_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self.post_evaluator.evaluate_run(self.run_id)
+            except asyncio.TimeoutError as exc:  # noqa: UP041
+                self._log("warning", "post-evaluation pass timed out", error=str(exc))
+            except Exception as exc:  # pragma: no cover - defensive
+                self._log("error", "post-evaluation error", error=str(exc))
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.POST_EVAL_INTERVAL_S)
+            except asyncio.TimeoutError:
+                continue
+
     async def _evaluation_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -623,9 +657,54 @@ class ExperimentService:
     # Run lifecycle
     # ------------------------------------------------------------------ #
 
+    def stop_requested(self) -> bool:
+        """True once any stop (SIGINT/SIGTERM/duration/error) has been requested."""
+        return self._stop_event.is_set()
+
+    @property
+    def stop_reason(self) -> str:
+        return self._stop_reason
+
     def request_stop(self, reason: str = "stop_requested") -> None:
-        self._stop_reason = reason
-        self._stop_event.set()
+        # Only the two interactive signal reasons count toward the "second
+        # Ctrl+C forces exit" behaviour; internal reasons (duration_elapsed,
+        # background_loop_error, ...) never escalate to a hard exit.
+        interactive = reason in {"sigint", "sigterm"}
+        if interactive:
+            self._user_stop_count += 1
+            self._stop_reason = reason
+            self._stop_event.set()
+            if self._user_stop_count == 1:
+                print(
+                    f"interrupt received ({reason}) — shutting down (draining, then "
+                    f"post-evaluating; max {SHUTDOWN_POST_EVAL_BUDGET_S:.0f}s of LLM work). "
+                    "Press Ctrl+C again to force exit.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    self.db.save_event(self.run_id, "WARNING", "run", "interrupt received", {"reason": reason})
+                except Exception:
+                    pass
+                return
+            # Second (or later) interactive interrupt: best-effort synchronous
+            # status save, then hard exit. The graceful path already failed to
+            # convince the operator that progress is ongoing.
+            print(
+                f"second interrupt ({reason}) — forcing exit",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                self.db.update_run_status(self.run_id, "STOPPED", f"{reason}_forced")
+                self.db.save_event(self.run_id, "WARNING", "run", "forced exit", {"reason": reason})
+                self.db.close()
+            except Exception:
+                pass
+            os._exit(128 + (signal.SIGINT if reason == "sigint" else signal.SIGTERM))
+        else:
+            self._stop_reason = reason
+            self._stop_event.set()
 
     async def run(self) -> None:
         await self.prepare()
@@ -637,6 +716,7 @@ class ExperimentService:
             asyncio.create_task(self._stale_monitor_loop(), name="stale-monitor-loop"),
             asyncio.create_task(self._market_status_loop(), name="market-status-loop"),
             asyncio.create_task(self._evaluation_loop(), name="evaluation-loop"),
+            asyncio.create_task(self._post_evaluation_loop(), name="post-evaluation-loop"),
         ]
         stop_task = asyncio.create_task(self._stop_event.wait(), name="stop-wait")
         deadline = (
@@ -700,6 +780,7 @@ class ExperimentService:
             "stale-monitor-loop": self._stale_monitor_loop,
             "market-status-loop": self._market_status_loop,
             "evaluation-loop": self._evaluation_loop,
+            "post-evaluation-loop": self._post_evaluation_loop,
         }
         factory = factories.get(name, self._heartbeat_loop)
         return asyncio.create_task(factory(), name=name)
@@ -707,6 +788,7 @@ class ExperimentService:
     async def _shutdown(
         self, loops: list[asyncio.Task[Any]], stop_task: asyncio.Task[Any]
     ) -> None:
+        print(f"shutting down ({self._stop_reason})…", file=sys.stderr, flush=True)
         self._stop_event.set()
         for task in loops:
             task.cancel()
@@ -743,12 +825,24 @@ class ExperimentService:
             self.evaluator.evaluate_run(self.run_id)
         except Exception:
             pass
+        # Optional LLM work at stop time is budget-capped: a slow/hung local
+        # model must not delay the operator's stop. On timeout the run is
+        # still marked STOPPED below, with the skip logged.
+        print(f"post-evaluating predictions (max {SHUTDOWN_POST_EVAL_BUDGET_S:.0f}s)…", file=sys.stderr, flush=True)
         try:
-            await self.post_evaluator.evaluate_run(self.run_id)
+            await asyncio.wait_for(self.post_evaluator.evaluate_run(self.run_id), timeout=SHUTDOWN_POST_EVAL_BUDGET_S)
+        except TimeoutError:  # noqa: UP041 - asyncio raises builtin TimeoutError
+            self._log("warning", "post-evaluation skipped (shutdown budget exhausted)")
+            try:
+                self.db.save_event(self.run_id, "WARNING", "run", "post-evaluation skipped (shutdown budget)", {})
+            except Exception:
+                pass
         except Exception:
             pass
         try:
-            await self.audit_service.maybe_audit(self.run_id)
+            await asyncio.wait_for(self.audit_service.maybe_audit(self.run_id), timeout=SHUTDOWN_AUDIT_BUDGET_S)
+        except TimeoutError:  # noqa: UP041
+            self._log("warning", "weight audit skipped (shutdown budget exhausted)")
         except Exception:
             pass
         await self.systemone_worker.stop()

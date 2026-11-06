@@ -220,11 +220,26 @@ def compute_indicators(candles: Sequence[Candle], pip_size: float, lookbacks: Se
     return result
 
 
+def _split_path(path: str) -> list[str]:
+    """Split a role field path into the segments used to walk the snapshot.
+
+    Return-window labels such as ``returns.0.5s`` are stored as a single *flat*
+    key in the snapshot (the decimal window becomes part of the key name), so the
+    part after ``returns.`` is kept as one key. Every other dotted path splits
+    normally. Keeping the flat key is what makes ``0.5s`` values resolvable at
+    all -- a naive ``split(".")`` would look for ``returns -> 0 -> 5s`` and find
+    nothing.
+    """
+    parts = path.split(".")
+    if parts and parts[0] == "returns" and len(parts) >= 2:
+        return [parts[0], ".".join(parts[1:])]
+    return parts
+
+
 def _resolve_dot_path(obj: Any, path: str) -> Any:
-    """Follow dot-separated keys in a nested dict, returning None if missing."""
-    keys = path.split(".")
+    """Follow a role field path in a nested dict, returning None if missing."""
     current = obj
-    for key in keys:
+    for key in _split_path(path):
         if isinstance(current, dict) and key in current:
             current = current[key]
         else:
@@ -264,7 +279,7 @@ def build_role_snapshot_with_missing(
         value = _resolve_dot_path(snapshot, spec.path)
         if value is None:
             missing.append(spec.path)
-        keys = spec.path.split(".")
+        keys = _split_path(spec.path)
         current = result
         for key in keys[:-1]:
             current = current.setdefault(key, {})
@@ -382,6 +397,48 @@ def recent_return(ticks: Sequence[dict[str, Any]], as_of_ns: int, window_s: floa
     return (_tick_mid(last) - base_mid) / base_mid
 
 
+def _attach_horizon_volatility(
+    indicators: dict[str, Any],
+    candles: Sequence[Candle],
+    origin_ns: int,
+    target_ns: int,
+    pip_size: float,
+) -> None:
+    """Attach the horizon-matched realized volatility to the indicator dict.
+
+    ``realized_volatility`` is a per-candle standard deviation (each candle spans
+    ``interval_s`` seconds). The prediction is made over the forward horizon
+    ``H = target_ns - origin_ns``, so the per-candle sigma is scaled by
+    ``sqrt(H / interval_s)`` (diffusion of independent per-bar returns) to give the
+    standard deviation of the return *over the prediction horizon* -- the
+    volatility the Aggressiveness policy normalizes against.
+
+    Unlike the estimator's horizon-matched value (``None`` unless ``H`` equals the
+    candle interval), this is defined whenever a per-candle sigma and a candle
+    interval are available, so it can serve as the normalization basis at any
+    horizon.
+    """
+    rv = indicators.get("realized_volatility") or {}
+    per_candle = None
+    for key in ("60", "30", "15", "5"):
+        value = rv.get(key)
+        if value is not None:
+            per_candle = value
+            break
+    interval_s = candles[-1].interval_s if candles else None
+    horizon_s = (target_ns - origin_ns) / 1_000_000_000
+    vol = None
+    if per_candle is not None and interval_s and horizon_s > 0 and interval_s > 0:
+        scaled = float(per_candle) * math.sqrt(horizon_s / float(interval_s))
+        if math.isfinite(scaled) and scaled > 0:
+            vol = round(scaled, 10)
+    indicators["horizon_volatility"] = vol
+    if vol is not None and pip_size:
+        close = indicators.get("close")
+        if close:
+            indicators["horizon_vol_pips"] = round(vol * float(close) / float(pip_size), 4)
+
+
 def build_snapshot(
     *,
     quote: Quote,
@@ -397,6 +454,7 @@ def build_snapshot(
 ) -> dict[str, Any]:
     selected = list(candles)[-lookback_candles:]
     indicators = compute_indicators(selected, pip_size)
+    _attach_horizon_volatility(indicators, selected, origin_ns, target_ns, pip_size)
     candle_payload = [
         {
             "t": c.open_time_ns // 1_000_000_000,
@@ -406,6 +464,7 @@ def build_snapshot(
             "c": float(c.close),
             "n": c.tick_count,
             "v": c.volume,
+            "interval_s": c.interval_s,
         }
         for c in selected
     ]

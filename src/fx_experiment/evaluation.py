@@ -55,8 +55,14 @@ class Evaluator:
                 )
             )
 
-    def evaluate_run(self, run_id: str) -> int:
+    def evaluate_run(self, run_id: str, *, market_run_id: str | None = None) -> int:
+        """Evaluate matured predictions; market data may come from another run.
+
+        ``market_run_id`` lets a replay run reuse the *source* run's tick
+        history (replays persist no ticks).  Defaults to ``run_id``.
+        """
         now = now_ns()
+        tick_run_id = market_run_id or run_id
         written = 0
         # Mechanical direction evaluation per session (refreshed pipeline).
         for row in self.db.aggregated_predictions_for_eval(run_id, now):
@@ -65,7 +71,7 @@ class Evaluator:
                 target_ns = int(row["target_ns"])
                 base_mid = Decimal(str(row["base_mid"]))
                 direction = str(row["direction"])
-                price_row = self.db.get_tick_at_or_after(run_id, target_ns)
+                price_row = self.db.get_tick_at_or_after(tick_run_id, target_ns)
                 if not price_row:
                     continue
                 realized_price = Decimal(str(price_row["mid"]))
@@ -97,12 +103,12 @@ class Evaluator:
             expected_return = float(row["expected_return"])
             expected_vol = float(row["expected_volatility"])
             direction = str(row["direction"])
-            flip_ms = self._flip_time_ms(run_id, row)
+            flip_ms = self._flip_time_ms(tick_run_id, row)
             for horizon in EVAL_HORIZONS_S:
                 key = (str(row["id"]), "", horizon, "mid")
                 if key in self._evaluated:
                     continue
-                price_row = self.db.get_tick_at_or_after(run_id, origin_ns + horizon * 1_000_000_000)
+                price_row = self.db.get_tick_at_or_after(tick_run_id, origin_ns + horizon * 1_000_000_000)
                 if not price_row:
                     continue
                 price = Decimal(str(price_row["mid"]))
@@ -138,7 +144,7 @@ class Evaluator:
                 key = ("", str(row["id"]), horizon, "mid")
                 if key in self._evaluated:
                     continue
-                price_row = self.db.get_tick_at_or_after(run_id, origin_ns + horizon * 1_000_000_000)
+                price_row = self.db.get_tick_at_or_after(tick_run_id, origin_ns + horizon * 1_000_000_000)
                 if not price_row:
                     continue
                 price = Decimal(str(price_row["mid"]))
@@ -249,6 +255,68 @@ class Evaluator:
         agent_latencies = self.db.get_llm_latencies(run_id, purpose="agent")
         aggregator_latencies = self.db.get_llm_latencies(run_id, purpose="aggregator")
         systemone_latencies = self.db.get_systemone_latencies(run_id)
+
+        llm_calls = self.db.get_llm_calls(run_id)
+        by_purpose: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {
+                "calls": 0,
+                "failed": 0,
+                "parse_failed": 0,
+                "latencies": [],
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "cached_input_tokens": 0,
+                "calls_with_usage": 0,
+                "prompt_bytes": 0,
+            }
+        )
+        for call in llm_calls:
+            bucket = by_purpose[str(call.get("purpose") or "unknown")]
+            bucket["calls"] += 1
+            if int(call.get("success") or 0) != 1:
+                bucket["failed"] += 1
+            if str(call.get("parse_status") or "ok") != "ok":
+                bucket["parse_failed"] += 1
+            bucket["latencies"].append(float(call.get("latency_ms") or 0.0))
+            bucket["prompt_bytes"] += int(call.get("prompt_bytes") or 0)
+            usage = call.get("usage") or {}
+            # Role paths through local System One record None ({}) when the
+            # provider reports no usage block.
+            if not any(int(v or 0) for v in (usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens"))):
+                continue
+            bucket["calls_with_usage"] += 1
+            inp = int(usage.get("prompt_tokens") or 0)
+            out = int(usage.get("completion_tokens") or 0)
+            total = int(usage.get("total_tokens") or (inp + out))
+            cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0) if isinstance(
+                usage.get("prompt_tokens_details"), dict
+            ) else 0
+            bucket["input_tokens"] += inp
+            bucket["output_tokens"] += out
+            bucket["total_tokens"] += total
+            bucket["cached_input_tokens"] += cached
+        for purpose, bucket in by_purpose.items():
+            lat = bucket.pop("latencies")
+            bucket["latency_ms"] = {
+                "p50": _pct(lat, 50),
+                "p95": _pct(lat, 95),
+                "p99": _pct(lat, 99),
+            }
+            bucket["cached_input_pct"] = (
+                round(bucket["cached_input_tokens"] / bucket["input_tokens"] * 100.0, 2)
+                if bucket["input_tokens"]
+                else 0.0
+            )
+            bucket["usage_coverage_pct"] = round(bucket["calls_with_usage"] / bucket["calls"] * 100.0, 1) if bucket["calls"] else 0.0
+
+        total_input = sum(b["input_tokens"] for b in by_purpose.values())
+        total_output = sum(b["output_tokens"] for b in by_purpose.values())
+        total_cached = sum(b["cached_input_tokens"] for b in by_purpose.values())
+        calls_with_usage = sum(b["calls_with_usage"] for b in by_purpose.values())
+        total_calls = sum(b["calls"] for b in by_purpose.values())
+        total_failed = sum(b["failed"] for b in by_purpose.values())
+        total_parse_failed = sum(b["parse_failed"] for b in by_purpose.values())
         predictions = self.db.get_aggregated_predictions(run_id, limit=100000)
         agreements = self.db.get_agreements(run_id)
         trades = self.db.get_trade_results(run_id)
@@ -327,6 +395,16 @@ class Evaluator:
                     "p95": _pct(agent_latencies, 95),
                     "p99": _pct(agent_latencies, 99),
                 },
+                "by_purpose": dict(by_purpose),
+                "total_input_tokens": total_input,
+                "total_output_tokens": total_output,
+                "total_tokens": total_input + total_output,
+                "cached_input_tokens": total_cached,
+                "cached_input_pct": round(total_cached / total_input * 100.0, 2) if total_input else 0.0,
+                "calls_with_usage": calls_with_usage,
+                "usage_coverage_pct": round(calls_with_usage / total_calls * 100.0, 1) if total_calls else 0.0,
+                "failed_calls": total_failed,
+                "parse_failed_calls": total_parse_failed,
             },
             "agreement": {
                 "mean": round(sum(agreement_values) / len(agreement_values), 6)

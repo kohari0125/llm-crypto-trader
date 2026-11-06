@@ -1,17 +1,17 @@
 # Crypto LLM Decision Experiment v0.4
 
 A paper-trading research harness for testing whether independent LLM analysts,
-aggregated under a fixed 60-second protocol, produce a tradable edge in BTCUSD.
+aggregated under a fixed-horizon prediction protocol, produce a tradable edge in
+crypto markets.
 
 The system is deliberately narrow:
 
 - **Paper trading only.** No private exchange API, API keys, or real orders.
 - **Public market data only.** The shipped live adapter uses the GMO Coin crypto
   Public REST and Public WebSocket APIs. Market-data calls require no key.
-- **BTCUSD is the internal symbol.** GMO Coin does not list a BTC/USD market.
-  The live config maps internal `BTCUSD` to GMO's public `BTC` symbol, whose
-  quotes and candles are BTC/JPY. The mapping is explicit in
-  `market.api_symbol`.
+- **Any GMO Coin public crypto market.** `market.symbol` is the experiment's
+  own market name and `market.api_symbol` is the symbol sent to GMO, whose
+  quotes and candles are JPY-quoted.
 - **Charts and technical inputs only.** Prompts forbid news, social media,
   fundamentals, order-book data, and external analyst opinions.
 - **Fully auditable.** Prompt bodies, SHA-256 digests, input snapshots, LLM
@@ -26,6 +26,7 @@ The system is deliberately narrow:
 - [Quick start](#quick-start)
 - [Experiment design](#experiment-design)
 - [Strategies A / B / C](#strategies-a--b--c)
+- [Latest long run (ETH, 6 hours)](#latest-long-run-eth-6-hours)
 - [Configuration](#configuration)
 - [Live setup](#live-setup)
 - [CLI reference](#cli-reference)
@@ -63,12 +64,14 @@ crypto market data plus real OpenAI-compatible and System One endpoints.
 
 Every prediction session follows one fixed sequence:
 
-1. The scheduler wakes at a boundary (every 60 seconds in the offline/live
-   configurations) and captures a **fixed snapshot** at `prediction_origin`.
-   The snapshot contains the quote at or before the origin, the last closed
-   1-minute candles, recent ticks, and deterministic indicators.
-2. The target is fixed at `origin + 60s`. Later data never changes the input
-   snapshot.
+1. The scheduler wakes at a boundary (every `time.prediction_interval_s`: 60
+   seconds in the offline configs, 30 seconds in the latest ETH long run) and
+   captures a **fixed snapshot** at `prediction_origin`. The snapshot contains
+   the quote at or before the origin, the last closed 1-minute candles, recent
+   ticks, and deterministic indicators.
+2. The target is fixed at `origin + time.prediction_horizon_s` (60 seconds in
+   the offline configs, 180 seconds in the latest ETH long run). Later data
+   never changes the input snapshot.
 3. All enabled agents run **in parallel** against the same snapshot. Each agent
    uses the same chat model, but its own external Markdown prompt. Agents never
    see each other's output.
@@ -86,14 +89,24 @@ Every prediction session follows one fixed sequence:
    execution confidence are separate values; deterministic risk gates always
    override an LLM or System One opinion.
 
+Steps 3–5 describe the legacy `agents` pipeline. The latest ETH long run used
+the **refreshed role pipeline** (`prediction.pipeline_mode: refreshed`): the
+eight roles `R1`–`R8` (`config/roles/*.md`) are answered in parallel by System
+One, each seeing only its configured snapshot fields (`roles[].fields`);
+deterministic code aggregates their probabilities and computes a
+volatility-normalized signal candidate (`aggressiveness.py`); and a chat-model
+integration call returns the final `BUY`/`SELL`/`HOLD`. A separate LLM
+post-evaluation judge later labels each role signal
+`YES`/`NO`/`UNVERIFIABLE` from a digest of the ticks between origin and expiry.
+
 Default trading assumptions:
 
 | Setting | Default |
 | --- | --- |
 | Initial capital per account | ¥1,000,000 |
-| Units per signal | 100 |
-| Contract size | 0.0001 BTC per unit |
-| Position size per signal | 0.01 BTC |
+| Units per signal | 100 (200 in the latest ETH long run) |
+| Contract size | `trading.contract_size`, in units of the market's base asset |
+| Position size per signal | units per signal × contract size (0.2 ETH in the latest ETH long run) |
 | Max open positions | 1 |
 | Max leverage | 10x |
 | Commission | 0 bps (config value; GMO taker fees are not deducted automatically) |
@@ -102,10 +115,11 @@ Default trading assumptions:
 | Daily loss stop | 2% |
 | Close at prediction target | yes |
 
-For BTC/JPY, one price unit is 1 JPY (GMO's tick size). The legacy schema still
-calls this `pip_size`; BTCUSD configs set it to `1.0`. The broker marks longs at
-the bid and shorts at the ask. Entry and exit spread, slippage, and commission
-are recorded separately in `virtual_orders` and `trade_results`.
+One price unit is `market.pip_size` in the quote currency (JPY for GMO crypto
+markets, e.g. `1.0` for ETH); the legacy schema still calls this `pip_size`. The
+broker marks longs at the bid and shorts at the ask. Entry and exit spread,
+slippage, and commission are recorded separately in `virtual_orders` and
+`trade_results`.
 
 ## Strategies A / B / C
 
@@ -138,6 +152,28 @@ The expected response is `{"answers": {...}, "usage": {...}}`. System One may
 use a different base URL, model, and API-key environment variable from the chat
 model. Its probabilities are advisory only and are not treated as calibrated.
 
+## Latest long run (ETH, 6 hours)
+
+The most recent long run (run `run_1ee1b9b7060c4a53bae691bf6beb8e2f`,
+2026-11-05 19:38 to 2026-11-06 01:38 JST, stored in
+`var/fx_experiment_eth_trade.sqlite3`) was driven by
+`config/live-eth-x8-One-d1-trade.yaml`:
+
+| Setting | Value |
+| --- | --- |
+| Market | GMO crypto `ETH` (JPY-quoted), max spread 100 price units |
+| Session interval / horizon | 30 s / 180 s |
+| Pipeline | `refreshed`: roles `R1`–`R8` answered by System One (`d1-2b`), `aggressiveness.level: aggressive` |
+| Chat model | `incoai/Qwen3.6-35B-A3B-Splash` with thinking disabled (integration and post-evaluation) |
+| Trading | Paper trading enabled, `ridge` estimator, 200 units × 0.001 ETH per signal, 1 price unit slippage per side |
+
+It produced 622 sessions and predictions (383 `HOLD`, 110 `BUY`, 129 `SELL`; none
+expired late) and 314 paper round-trips across A, B and C (90 / 90 / 134) with a
+net PnL of −¥272 / −¥1,694 / −¥1,251 after ¥983 / ¥983 / ¥1,211 in spread and
+slippage costs. The directional hit rate at expiry was 48.9% (n = 235, Wilson 95%
+CI 0.426–0.553), i.e. not distinguishable from chance; see
+`var/reports/research-2026-11-06.md`.
+
 ## Configuration
 
 All timestamps are UTC nanoseconds in storage. Prices and money are stored as
@@ -147,21 +183,23 @@ Key files:
 
 | Path | Purpose |
 | --- | --- |
-| `config/smoke.yaml` | 5s horizon, synthetic BTCUSD, fake providers, 8 agents. |
-| `config/offline.yaml` | 60s horizon, synthetic BTCUSD, fake providers. |
-| `config/live.yaml` | GMO crypto public BTC data + real chat/System One endpoints. |
-| `config/agents/_common.md` | Shared hard rules and output contract. |
-| `config/agents/*.md` | Eight independent analyst lenses. |
+| `config/smoke.yaml` | 5s horizon, synthetic market, fake providers, 8 agents. |
+| `config/offline.yaml` | 60s horizon, synthetic market, fake providers. |
+| `config/live.yaml` | GMO crypto public market data + real chat/System One endpoints. |
+| `config/live-eth-x8-One-d1-trade.yaml` | Paper-trading trial config of the latest ETH long run (refreshed roles, 30s interval, 180s horizon). |
+| `config/agents/_common.md` | Shared hard rules and output contract (legacy pipeline). |
+| `config/agents/*.md` | Eight independent analyst lenses (legacy pipeline). |
+| `config/roles/_role_common.md`, `config/roles/R*.md` | Shared role instructions and the eight `R1`–`R8` role prompts (refreshed pipeline). |
 | `config/agents/aggregator.md` | Aggregator-only synthesis instructions. |
 | `config/decisions/adaptive_systemone.yaml` | Typed System One questions. |
 
-The live market block contains both names:
+The live market block contains both names (any GMO public crypto market works):
 
 ```yaml
 market:
   provider: gmo_crypto
-  symbol: BTCUSD        # internal name in quotes, candles, and SQLite
-  api_symbol: BTC       # GMO public API symbol (BTC/JPY)
+  symbol: <name>         # internal name in quotes, candles, and SQLite
+  api_symbol: <symbol>   # GMO public API symbol (market is JPY-quoted)
   rest_url: https://api.coin.z.com/public
   ws_url: wss://api.coin.z.com/ws/public/v1
 ```
@@ -181,7 +219,7 @@ The live adapter uses:
 
 - REST base: `https://api.coin.z.com/public`
 - WebSocket: `wss://api.coin.z.com/ws/public/v1`
-- Ticker subscription: `{"command": "subscribe", "channel": "ticker", "symbol": "BTC"}`
+- Ticker subscription: `{"command": "subscribe", "channel": "ticker", "symbol": "<api_symbol>"}`
 
 GMO's documentation overview lists the WebSocket base as
 `wss://api.coin.z.com/ws/public`, while its own request examples use the
@@ -191,12 +229,16 @@ versioned `/v1` endpoint. As of this migration the unversioned URL returns HTTP
 GMO limits subscribe/unsubscribe control messages to roughly one request per
 second per IP. The adapter deduplicates subscriptions and enforces
 `market.ws_control_min_interval_s` (default `1.0`). The WebSocket client answers
-server pings automatically; reconnects use bounded exponential backoff.
+server pings automatically; reconnects use bounded exponential backoff. If no
+WebSocket ticker arrives for `market.ws_stale_after_s` (default `10.0`), the
+adapter polls the REST ticker every `market.rest_fallback_interval_s` (default
+`2.0`) until fresh WebSocket quotes resume; the latest ETH long run received
+about two thirds of its ticks through this fallback.
 
 Crypto klines use a single OHLC series:
 
 ```text
-GET /public/v1/klines?symbol=BTC&interval=1min&date=YYYYMMDD
+GET /public/v1/klines?symbol=<api_symbol>&interval=1min&date=YYYYMMDD
 ```
 
 There is no `priceType` parameter and no BID/ASK merge. The adapter records the
@@ -269,6 +311,7 @@ Examples:
 - Prediction status counts, aggregator latency, and prediction latency.
 - Prediction accuracy / MAE / range error at 0, 10, 30, and 60 seconds.
 - Per-agent direction accuracy and MAE.
+- Per-role post-evaluation verdicts (`YES` / `NO` / `UNVERIFIABLE`) and YES rate.
 - Mean agreement and effective agent count.
 - LLM and System One call counts and latency percentiles.
 - Per-strategy trades, gross/net PnL, costs, win rate, drawdown, final equity.
@@ -311,6 +354,15 @@ Main tables:
 Every order and trade keeps `prediction_id` and `decision_id` lineage where
 applicable. Expired predictions remain queryable but cannot produce new trades.
 
+With the `sqlite3` CLI installed you can inspect a run's database directly.
+WAL mode makes read-only inspection safe while a run is live:
+
+```bash
+sqlite3 -readonly var/fx_experiment_smoke.sqlite3 '.tables'
+sqlite3 -readonly var/fx_experiment_smoke.sqlite3 \
+  'SELECT status, COUNT(*) FROM experiment_runs GROUP BY status;'
+```
+
 ## Testing
 
 ```bash
@@ -327,9 +379,9 @@ every environment; contract behavior is covered with mocked transports, and
 
 ## Limitations
 
-- **BTCUSD is an internal label only.** GMO Coin's public crypto API lists BTC
-  as a BTC/JPY market (`BTC`), not a BTC/USD market. The adapter maps the
-  internal `BTCUSD` symbol to GMO `BTC`; no USD conversion is performed.
+- **Markets are JPY-quoted.** GMO Coin's public crypto API lists each market
+  under its own symbol (for example `BTC` is the BTC/JPY market); `symbol` is
+  only the experiment's internal name and no currency conversion is performed.
 - GMO's unversioned WebSocket base (`/ws/public`) returned HTTP 404 during
   verification. The shipped config uses `/ws/public/v1`, matching GMO's request
   examples.

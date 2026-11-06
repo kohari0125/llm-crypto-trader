@@ -8,8 +8,10 @@ import pytest
 from fx_experiment.config import LLMConfig
 from fx_experiment.llm import ChatRequest, OpenAICompatChatClient
 
-# The LM Studio-style server at REMOVED:1234 rejects every
-# response_format.type except these two (run_5e0f108c41f443249d115de26280e277).
+# The LM Studio-style server at REMOVED:1234 rejects grammars whose
+# token table exceeds LOCALS_MAX_TABLE_GB ("schema or regex is too large",
+# HTTP 400), e.g. string maxLength expansions. Wire schemas must stay small;
+# see tests/test_wire_schemas.py.
 ACCEPTED_TYPES = {"json_schema", "text"}
 REJECTION_BODY = {"error": "'response_format.type' must be 'json_schema' or 'text'"}
 
@@ -89,6 +91,70 @@ async def test_falls_back_to_text_when_server_rejects_json_schema():
     assert response.error is None
     assert response.parsed == {}
     assert response.attempts == 1  # shape correction is not a retry
+
+
+@pytest.mark.asyncio
+async def test_rejected_json_schema_attempt_is_recorded_and_logged(caplog):
+    import logging
+
+    seen: list[str] = []
+    recorded: list[dict] = []
+    rejection = {
+        "error": {
+            "message": "the schema or regex is too large: LOCALS_MAX_TABLE_GB",
+            "type": "server_error",
+            "code": "400",
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        rf_type = body["response_format"]["type"]
+        seen.append(rf_type)
+        if rf_type == "json_schema":
+            return httpx.Response(400, json=rejection)
+        return _ok_response(body)
+
+    client = _client(handler)
+    client.recorder = recorded.append
+    with caplog.at_level(logging.WARNING, logger="fx_experiment.llm"):
+        response = await client.complete(
+            ChatRequest(
+                messages=[{"role": "user", "content": "hi"}],
+                schema={"type": "object"},
+                schema_name="test",
+                temperature=0.7,
+                max_tokens=100,
+                purpose="test",
+            )
+        )
+    await client.close()
+
+    assert seen == ["json_schema", "text"]
+    assert response.http_status == 200
+    assert len(recorded) == 1
+    row = recorded[0]
+    assert row["http_status"] == 400
+    assert row["purpose"] == "test"
+    assert row["attempt"] == 1
+    assert "LOCALS_MAX_TABLE_GB" in row["error"]
+    assert "json_schema" in row["request_json"]
+    assert any("LOCALS_MAX_TABLE_GB" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_transient_500_does_not_record_attempt():
+    recorded: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    client = _client(handler, max_retries=1)
+    client.recorder = recorded.append
+    response = await client.complete(_request())
+    await client.close()
+    assert response.http_status == 500
+    assert recorded == []
 
 
 @pytest.mark.asyncio

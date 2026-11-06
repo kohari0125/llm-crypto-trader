@@ -1,0 +1,146 @@
+# ETH paper-trading trial.
+#
+# The chat/aggregator endpoint and the System One endpoint are intentionally
+# independent. Replace the URLs/models below with your local LM Studio or
+# llama.cpp servers, then set LLM_API_KEY / SYSTEMONE_API_KEY if your servers
+# require bearer authentication.
+#
+# Targets:
+#   - GMO Coin crypto Public REST + WebSocket for ETH (GMO API symbol ETH)
+#   - an OpenAI-compatible chat endpoint for agents and aggregation
+#     (incoai/Qwen3.6-35B-A3B-Splash on REMOVED:1234)
+#   - a TypeSafe-compatible POST /v1/systemone endpoint for Strategy C
+#
+# Paper trading only (the broker is simulated; no live orders exist). The
+# decision gates are intentionally unchanged from the base trade template
+# except for the documented spread limit.
+run:
+  name: fx-llm-eth-trade
+  variant: 8-d1-eth-trade
+  replicate: 1
+  seed: 42
+  notes: "ETH paper-trading trial; decision gates unchanged (trading_enabled, spread limit, execution confidence); dedicated database."
+
+time:
+  prediction_interval_s: 30
+  prediction_horizon_s: 180
+  decision_interval_ms: 500
+  warmup_bars: 60
+  candle_interval_s: 60
+  lookback_candles: 60
+  scheduler_grace_ms: 500
+
+market:
+  provider: gmo_crypto
+  symbol: ETH
+  api_symbol: ETH
+  rest_url: https://api.coin.z.com/public
+  ws_url: wss://api.coin.z.com/ws/public
+  ws_control_min_interval_s: 1.0
+  bootstrap_days: 2
+  stale_quote_ms: 5000
+  max_spread_pips: 100.0
+  pip_size: 1.0
+  tick_size: 1.0
+  max_jump_pips: 100000.0
+  reconnect_min_s: 1.0
+  reconnect_max_s: 30.0
+  status_poll_s: 30.0
+
+llm:
+  provider: openai_compat
+  base_url: http://REMOVED:1234/v1
+  model: incoai/Qwen3.6-35B-A3B-Splash
+  api_key_env: LLM_API_KEY
+  temperature: 0.9
+  top_p: 0.95
+  max_tokens: 4096
+  timeout_s: 60
+  max_retries: 2
+  structured_output: json_schema
+  concurrency: 8
+  # Thinking OFF for the full trial: with reasoning traces, integration ran
+  # ~24s/call (two >=37s) and post_eval ~46s/call, saturating the 30s cadence
+  # (15-min trial run_6f2cd991...). Non-thinking 35B-A3B measures ~2s idle -
+  # enough headroom even when the 116 server is shared with other workloads.
+  reasoning_effort: none
+  chat_template_kwargs:
+    enable_thinking: false
+
+prompts:
+  common: agents/_common.md
+
+aggregator:
+  prompt: agents/aggregator.md
+  temperature: 0.2
+  max_tokens: 4096
+
+decision:
+  provider: systemone
+  base_url: http://localhost:1234/v1
+  model: d1-2b
+  api_key_env: SYSTEMONE_API_KEY
+  timeout_ms: 1000
+  max_answer_age_ms: 1500
+  min_interval_ms: 500
+  questions_file: decisions/adaptive_systemone.yaml
+  fallback: flat
+  min_remaining_s: 1.0
+  neutral_hold: true
+  estimator: ridge
+  estimator_min_samples: 30
+  trading_enabled: true
+
+trading:
+  initial_capital_jpy: 1000000
+  units_per_signal: 200
+  contract_size: 0.001
+  max_positions: 1
+  max_leverage: 10.0
+  commission_bps: 0.0
+  slippage_pips: 1.0
+  max_spread_pips: 100.0
+  daily_loss_limit_pct: 2.0
+  close_at_target: true
+  close_positions_on_stop: true
+  performance_snapshot_interval_s: 5.0
+
+prediction:
+  min_successful_agents: 2
+  max_backlog_warn: 10
+  store_rendered_prompts: true
+  pipeline_mode: refreshed
+
+# Prediction-sensitivity policy for the roles pipeline. "balanced" is the
+# default. This only changes how readily the roles / final-decision layer call
+# UP/DOWN vs NEUTRAL/HOLD; it never touches the trading gates (edge,
+# execution confidence, spread, reliability, trading_enabled).
+aggressiveness:
+  level: aggressive
+
+storage:
+  path: var/fx_experiment_eth_trade.sqlite3
+  retention_days: 90
+
+logging:
+  level: INFO
+  dir: var/log
+  json: true
+
+agents:
+  - id: momentum
+    prompt: agents/momentum.md
+  - id: trend
+    prompt: agents/trend.md
+  - id: mean_reversion
+    prompt: agents/mean_reversion.md
+  - id: volatility
+    prompt: agents/volatility.md
+  - id: risk
+    prompt: agents/risk.md
+  - id: price_action
+    prompt: agents/price_action.md
+  - id: technical
+    prompt: agents/technical.md
+  - id: contrarian
+    prompt: agents/contrarian.md
